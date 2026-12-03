@@ -1,0 +1,67 @@
+{
+  // omni-dav 配置文件（JSONC 格式：支持 // 与 /* */ 注释、尾逗号，以及 $HOME / ${HOME} 展开）
+  // 默认路径：~/.config/omni-dav/config.json（包含凭证时建议权限 0600）
+
+  "server": {
+    "listen": "127.0.0.2:18080",
+    "davPrefix": "/dav",
+    // 为空时自动读取 os.Hostname()，用于默认远端目录映射 /{hostname}/{real-dir}
+    // "hostname": "my-host",
+    // 可选 WebDAV BasicAuth（配置 username 时必须同时配置 password）
+    "username": "",
+    "password": "",
+  },
+
+  "tokenStorePath": "$HOME/.local/share/omni-dav/tokens.json",
+  "statePath": "$HOME/.local/share/omni-dav/state.json",
+
+  // 多租户云盘账号配置（至少定义一个租户；租户名仅允许 ^[a-zA-Z0-9][a-zA-Z0-9._-]*$）
+  // TokenStore 中每个租户凭证按 "baidu:<tenant>" 独立隔离存储
+  "tenants": {
+    "main": {
+      "baidu": {
+        "remoteRoot": "/dav",
+        // 默认 false：使用内置公开桌面端 OAuth 应用走官方 Device Code 授权与续期，无需个人申请开发者应用
+        // 若同时留空 clientID / clientSecret 将自动注入默认应用凭证；仅填写其中之一会显式报错
+        // 如需改用 OpenList 在线刷新接口，可设为 true 并配置 onlineAPIURL
+        "useOnlineAPI": false,
+        "onlineAPIURL": "https://api.oplist.org/baiduyun/renewapi",
+        "clientID": "",
+        "clientSecret": "",
+        // 0 表示根据账号 VIP 等级自动选择分片大小（普通 4MB / VIP 16MB / SVIP 32MB）
+        "partSizeMB": 0,
+        "uploadThread": 3,
+        "tpsLimit": 3,
+        "downloadUA": "pan.baidu.com",
+      },
+    },
+  },
+
+  "encryption": {
+    // base64 编码的 32 字节 AES-256 密钥；留空时 serve/push 自动生成并写回（日志会提示备份）
+    // 也可手动生成：omni-dav keygen [--force]
+    // 密钥丢失后云端 .enc / .tar.gz.enc 文件将永久无法解密，请务必将配置纳入 git 托管备份
+    "key": "",
+  },
+
+  /*
+   * 需要后台监听与增量推送的本地目录列表：
+   * - tenant 为必填项，必须引用 tenants 中已定义的租户名
+   * - remotePath 为空时自动映射为 /{hostname}/{real-dir}
+   * - plugins 支持 "enc"（逐文件加密追加 .enc）或 "archive+enc"（目录打包 tar.gz 加密）
+   */
+  "dirs": [
+    {
+      "tenant": "main",
+      "name": "notes",
+      "localPath": "$HOME/notes",
+      // "remotePath": "/my-host/home/user/notes",
+      "plugins": ["enc"],
+      "excludes": ["*.tmp", "*.swp"],
+      "skipHidden": true,
+      "watch": true,
+      "interval": "5m",
+      "debounce": "3s",
+    },
+  ],
+}
