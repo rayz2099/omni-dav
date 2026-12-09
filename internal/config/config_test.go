@@ -596,3 +596,59 @@ func TestLoadOrBootstrap(t *testing.T) {
 		t.Fatalf("existing config was overwritten: hostname = %q, want kept-host", loadedAgain.Server.Hostname)
 	}
 }
+
+func TestCacheAndServerDefaultsAndValidation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	// 1. 默认值：ignoreAppleJunk=true，readOnly=false，dirCacheTTL=20s，cache.dir 自动展开。
+	cfg, err := config.Parse([]byte(`{"tenants":{"main":{"baidu":{}}}}`))
+	if err != nil {
+		t.Fatalf("Parse minimal failed: %v", err)
+	}
+	if cfg.Server.ReadOnly {
+		t.Fatal("default Server.ReadOnly = true, want false")
+	}
+	if !cfg.Server.EffectiveIgnoreAppleJunk() {
+		t.Fatal("default EffectiveIgnoreAppleJunk() = false, want true")
+	}
+	if got := cfg.Cache.EffectiveDirCacheTTL(); got != 20*time.Second {
+		t.Fatalf("default EffectiveDirCacheTTL() = %v, want 20s", got)
+	}
+	wantDir := filepath.Join(home, ".cache", "omni-dav", "read-cache")
+	if cfg.Cache.Dir != wantDir {
+		t.Fatalf("default Cache.Dir = %q, want %q", cfg.Cache.Dir, wantDir)
+	}
+
+	// 2. 开启 maxSizeMB 但未填 maxFileSizeMB 时，自动取 min(64, maxSizeMB)。
+	cfgSmall, err := config.Parse([]byte(`{
+		"server": {"readOnly": true, "ignoreAppleJunk": false},
+		"cache": {"maxSizeMB": 32, "dirCacheTTL": "0s"},
+		"tenants": {"main": {"baidu": {}}}
+	}`))
+	if err != nil {
+		t.Fatalf("Parse custom cache failed: %v", err)
+	}
+	if !cfgSmall.Server.ReadOnly || cfgSmall.Server.EffectiveIgnoreAppleJunk() {
+		t.Fatalf("unexpected server flags: readOnly=%v ignoreAppleJunk=%v", cfgSmall.Server.ReadOnly, cfgSmall.Server.EffectiveIgnoreAppleJunk())
+	}
+	if cfgSmall.Cache.MaxFileSizeMB != 32 {
+		t.Fatalf("MaxFileSizeMB = %d, want 32", cfgSmall.Cache.MaxFileSizeMB)
+	}
+	if got := cfgSmall.Cache.EffectiveDirCacheTTL(); got != 0 {
+		t.Fatalf("EffectiveDirCacheTTL() = %v, want 0", got)
+	}
+
+	// 3. 非法配置必须显式拒绝。
+	badCases := []string{
+		`{"cache":{"maxSizeMB":-1},"tenants":{"main":{"baidu":{}}}}`,
+		`{"cache":{"maxSizeMB":100,"maxFileSizeMB":200},"tenants":{"main":{"baidu":{}}}}`,
+		`{"cache":{"dirCacheTTL":"not-a-duration"},"tenants":{"main":{"baidu":{}}}}`,
+		`{"cache":{"dirCacheTTL":"-5s"},"tenants":{"main":{"baidu":{}}}}`,
+	}
+	for _, raw := range badCases {
+		if _, err := config.Parse([]byte(raw)); err == nil {
+			t.Fatalf("Parse(%s) succeeded, want validation error", raw)
+		}
+	}
+}

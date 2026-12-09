@@ -10,6 +10,18 @@
     // 可选 WebDAV BasicAuth（配置 username 时必须同时配置 password）
     "username": "",
     "password": "",
+    // 只读模式：开启后拒绝所有 PUT/DELETE/MKCOL/MOVE/COPY 写请求（适合 macOS Finder 只读看图）
+    "readOnly": false,
+    // 拦截 Finder/QuickLook 产生的 ._* / .DS_Store / .Spotlight-V100 等元数据探测（默认 true）
+    "ignoreAppleJunk": true,
+  },
+
+  // WebDAV 读缓存：开启 maxSizeMB (>0) 可在本地磁盘持久化 LRU 缓存小文件与照片，加速 Finder 浏览
+  "cache": {
+    "dir": "$HOME/.cache/omni-dav/read-cache",
+    "maxSizeMB": 0,
+    "maxFileSizeMB": 64,
+    "dirCacheTTL": "20s",
   },
 
   "tokenStorePath": "$HOME/.local/share/omni-dav/tokens.json",

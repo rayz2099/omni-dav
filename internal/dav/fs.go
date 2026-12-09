@@ -54,18 +54,42 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// WithReadCache 注入本地磁盘持久化读缓存，用于加速重复读取与 Finder 缩略图加载。
+func WithReadCache(rc *ReadCache) Option {
+	return func(f *FS) {
+		f.readCache = rc
+	}
+}
+
+// WithReadOnly 控制是否开启只读模式，拒绝所有 WebDAV 写入与删除操作。
+func WithReadOnly(ro bool) Option {
+	return func(f *FS) {
+		f.readOnly = ro
+	}
+}
+
+// WithIgnoreAppleJunk 控制是否短路拦截 macOS Finder/QuickLook 元数据探测文件。
+func WithIgnoreAppleJunk(ignore bool) Option {
+	return func(f *FS) {
+		f.ignoreAppleJunk = ignore
+	}
+}
+
 // FS 将单个租户的 StorageProvider 适配为 webdav.FileSystem，提供 /{hostname}/{dir-name}/... 虚拟路由与透传访问。
 type FS struct {
-	tenant   string
-	prov     provider.StorageProvider
-	hostname string
-	mounts   []DirMount
-	byName   map[string]DirMount
-	cacheTTL time.Duration
-	now      func() time.Time
-	cache    *ListCache
-	log      *slog.Logger
-	bootTime time.Time
+	tenant          string
+	prov            provider.StorageProvider
+	hostname        string
+	mounts          []DirMount
+	byName          map[string]DirMount
+	cacheTTL        time.Duration
+	now             func() time.Time
+	cache           *ListCache
+	readCache       *ReadCache
+	readOnly        bool
+	ignoreAppleJunk bool
+	log             *slog.Logger
+	bootTime        time.Time
 }
 
 // NewTenantFS 为指定租户构建独立的 WebDAV 虚拟文件系统，严格隔离其存储后端、挂载别名与目录缓存。
@@ -78,14 +102,15 @@ func NewTenantFS(tenant string, prov provider.StorageProvider, hostname string, 
 	}
 
 	fs := &FS{
-		tenant:   tenant,
-		prov:     prov,
-		hostname: strings.TrimSpace(hostname),
-		byName:   make(map[string]DirMount, len(mounts)),
-		cacheTTL: DefaultCacheTTL,
-		now:      func() time.Time { return time.Now().UTC() },
-		log:      slog.Default(),
-		bootTime: time.Now().UTC(),
+		tenant:          tenant,
+		prov:            prov,
+		hostname:        strings.TrimSpace(hostname),
+		byName:          make(map[string]DirMount, len(mounts)),
+		cacheTTL:        DefaultCacheTTL,
+		now:             func() time.Time { return time.Now().UTC() },
+		ignoreAppleJunk: true,
+		log:             slog.Default(),
+		bootTime:        time.Now().UTC(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -186,6 +211,9 @@ func (f *FS) resolvePath(name string) resolvedPath {
 
 // Mkdir 在远端创建目录并主动失效相关缓存；虚拟根路径不允许覆盖创建。
 func (f *FS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
+	if f.readOnly || (f.ignoreAppleJunk && isAppleJunkPath(name)) {
+		return os.ErrPermission
+	}
 	res := f.resolvePath(name)
 	switch res.kind {
 	case pathVirtualRoot, pathVirtualHost:
@@ -205,6 +233,9 @@ func (f *FS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
 
 // RemoveAll 删除远端文件或目录并清理缓存；禁止通过 WebDAV 误删虚拟主机挂载树本身。
 func (f *FS) RemoveAll(ctx context.Context, name string) error {
+	if f.readOnly || (f.ignoreAppleJunk && isAppleJunkPath(name)) {
+		return os.ErrPermission
+	}
 	res := f.resolvePath(name)
 	switch res.kind {
 	case pathVirtualRoot, pathVirtualHost, pathMountRoot:
@@ -225,6 +256,9 @@ func (f *FS) RemoveAll(ctx context.Context, name string) error {
 
 // Rename 移动或重命名远端资源，并同时失效源、目标及其父目录缓存。
 func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
+	if f.readOnly || (f.ignoreAppleJunk && (isAppleJunkPath(oldName) || isAppleJunkPath(newName))) {
+		return os.ErrPermission
+	}
 	src := f.resolvePath(oldName)
 	dst := f.resolvePath(newName)
 	if src.kind == pathNotFound || dst.kind == pathNotFound {
@@ -242,6 +276,9 @@ func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
 
 // Stat 查询文件或目录元信息，优先命中目录/单项短缓存以降低远端 API 频次。
 func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if f.ignoreAppleJunk && isAppleJunkPath(name) {
+		return nil, os.ErrNotExist
+	}
 	res := f.resolvePath(name)
 	switch res.kind {
 	case pathVirtualRoot:
@@ -276,6 +313,15 @@ func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 // OpenFile 按读写模式打开远端文件或目录：只读文件采用按需懒打开支持 Range Seek；写入先落盘临时文件以获取精确大小。
 func (f *FS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
+	if isWrite && f.readOnly {
+		return nil, os.ErrPermission
+	}
+	if f.ignoreAppleJunk && isAppleJunkPath(name) {
+		if isWrite {
+			return nil, os.ErrPermission
+		}
+		return nil, os.ErrNotExist
+	}
 	res := f.resolvePath(name)
 
 	if isWrite {
@@ -367,8 +413,10 @@ func (f *FS) openReadFile(ctx context.Context, res resolvedPath) (webdav.File, e
 }
 
 func (f *FS) statProvider(ctx context.Context, remotePath string) (*provider.Entry, error) {
-	if cached, ok := f.cache.GetStat(remotePath); ok {
+	if cached, found, missing := f.cache.LookupStat(remotePath); found {
 		return cached, nil
+	} else if missing {
+		return nil, provider.ErrNotFound
 	}
 	entry, err := f.prov.Stat(ctx, remotePath)
 	if err != nil {
@@ -514,12 +562,13 @@ type davReadFile struct {
 	entry      provider.Entry
 	remotePath string
 
-	reader   io.ReadCloser
-	offset   int64
-	streamAt int64
-	dirInfos []os.FileInfo
+	localFile *os.File
+	reader    io.ReadCloser
+	offset    int64
+	streamAt  int64
+	dirInfos  []os.FileInfo
 	dirLoaded bool
-	dirPos   int
+	dirPos    int
 }
 
 func (f *davReadFile) Stat() (os.FileInfo, error) {
@@ -577,6 +626,13 @@ func (f *davReadFile) Seek(offset int64, whence int) (int64, error) {
 	if next < 0 {
 		return 0, os.ErrInvalid
 	}
+	if f.localFile != nil {
+		if _, err := f.localFile.Seek(next, io.SeekStart); err != nil {
+			return 0, err
+		}
+		f.offset = next
+		return next, nil
+	}
 	if f.reader != nil && next != f.streamAt {
 		_ = f.reader.Close()
 		f.reader = nil
@@ -591,6 +647,29 @@ func (f *davReadFile) Read(p []byte) (int, error) {
 	}
 	if f.offset >= f.entry.Size {
 		return 0, io.EOF
+	}
+	if f.localFile == nil && f.reader == nil && f.fs.readCache != nil {
+		lf, cached, err := f.fs.readCache.Open(f.ctx, f.fs.tenant, f.remotePath, f.entry, func(c context.Context) (io.ReadCloser, error) {
+			rc, _, openErr := f.fs.prov.Open(c, f.remotePath, 0, -1)
+			return rc, openErr
+		})
+		if err != nil {
+			return 0, mapProviderErr(err)
+		}
+		if cached && lf != nil {
+			if f.offset > 0 {
+				if _, seekErr := lf.Seek(f.offset, io.SeekStart); seekErr != nil {
+					_ = lf.Close()
+					return 0, seekErr
+				}
+			}
+			f.localFile = lf
+		}
+	}
+	if f.localFile != nil {
+		n, err := f.localFile.Read(p)
+		f.offset += int64(n)
+		return n, err
 	}
 	// 延迟到实际读取字节时再打开远端流，使 HEAD 与 Range 请求能够直达目标偏移。
 	if f.reader == nil {
@@ -608,12 +687,20 @@ func (f *davReadFile) Read(p []byte) (int, error) {
 }
 
 func (f *davReadFile) Close() error {
-	if f.reader != nil {
-		err := f.reader.Close()
-		f.reader = nil
-		return err
+	var errs []error
+	if f.localFile != nil {
+		if err := f.localFile.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		f.localFile = nil
 	}
-	return nil
+	if f.reader != nil {
+		if err := f.reader.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		f.reader = nil
+	}
+	return errors.Join(errs...)
 }
 
 type davWriteFile struct {

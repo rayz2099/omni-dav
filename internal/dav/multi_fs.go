@@ -18,17 +18,36 @@ import (
 	"omni-dav/internal/provider"
 )
 
+// MultiOption 用于定制 MultiFS 的只读保护与 macOS 元数据探测过滤等全局策略。
+type MultiOption func(*MultiFS)
+
+// WithMultiReadOnly 设置多租户 WebDAV 根文件系统的全局只读模式。
+func WithMultiReadOnly(ro bool) MultiOption {
+	return func(m *MultiFS) {
+		m.readOnly = ro
+	}
+}
+
+// WithMultiIgnoreAppleJunk 控制是否在多租户路由层提前拦截 Finder 元数据探测文件。
+func WithMultiIgnoreAppleJunk(ignore bool) MultiOption {
+	return func(m *MultiFS) {
+		m.ignoreAppleJunk = ignore
+	}
+}
+
 // MultiFS 将多个租户的 *FS 聚合为单一 webdav.FileSystem，在根路径下按 /<tenant>/... 提供强隔离路由。
 // 根路径 / 仅作为只读虚拟目录列举租户列表，防止客户端误写入或跨租户移动破坏账号边界。
 type MultiFS struct {
-	tenants  map[string]*FS
-	names    []string
-	bootTime time.Time
-	log      *slog.Logger
+	tenants         map[string]*FS
+	names           []string
+	bootTime        time.Time
+	readOnly        bool
+	ignoreAppleJunk bool
+	log             *slog.Logger
 }
 
 // NewMultiFS 构造多租户 WebDAV 文件系统；要求至少包含一个合法租户且映射键与租户实例一致。
-func NewMultiFS(tenants map[string]*FS, log *slog.Logger) (*MultiFS, error) {
+func NewMultiFS(tenants map[string]*FS, log *slog.Logger, opts ...MultiOption) (*MultiFS, error) {
 	if len(tenants) == 0 {
 		return nil, errors.New("dav: at least one tenant fs is required")
 	}
@@ -53,12 +72,19 @@ func NewMultiFS(tenants map[string]*FS, log *slog.Logger) (*MultiFS, error) {
 	}
 	sort.Strings(names)
 
-	return &MultiFS{
-		tenants:  copied,
-		names:    names,
-		bootTime: time.Now().UTC(),
-		log:      log,
-	}, nil
+	m := &MultiFS{
+		tenants:         copied,
+		names:           names,
+		bootTime:        time.Now().UTC(),
+		ignoreAppleJunk: true,
+		log:             log,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m, nil
 }
 
 // TenantNames 返回按字典序排列的全部已挂载租户名称副本。
@@ -94,6 +120,9 @@ func (m *MultiFS) InvalidateCache(tenant, remotePath string) {
 
 // Mkdir 将目录创建路由至对应租户；禁止在根路径 / 或租户根 /<tenant> 上执行写操作。
 func (m *MultiFS) Mkdir(ctx context.Context, name string, perm os.FileMode) error {
+	if m.readOnly || (m.ignoreAppleJunk && isAppleJunkPath(name)) {
+		return os.ErrPermission
+	}
 	tenant, sub, isRoot := splitTenantPath(name)
 	if isRoot || sub == "/" {
 		m.log.Warn("refusing mkdir on multi-tenant root or tenant root", "path", name)
@@ -109,6 +138,15 @@ func (m *MultiFS) Mkdir(ctx context.Context, name string, perm os.FileMode) erro
 // OpenFile 处理多租户根列举与租户子树读写；根路径与租户根本身禁止任何写入模式打开。
 func (m *MultiFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
+	if isWrite && m.readOnly {
+		return nil, os.ErrPermission
+	}
+	if m.ignoreAppleJunk && isAppleJunkPath(name) {
+		if isWrite {
+			return nil, os.ErrPermission
+		}
+		return nil, os.ErrNotExist
+	}
 	tenant, sub, isRoot := splitTenantPath(name)
 
 	if isRoot {
@@ -144,6 +182,9 @@ func (m *MultiFS) OpenFile(ctx context.Context, name string, flag int, perm os.F
 
 // RemoveAll 将删除路由至对应租户；禁止删除根路径 / 或已配置的租户根 /<tenant>。
 func (m *MultiFS) RemoveAll(ctx context.Context, name string) error {
+	if m.readOnly || (m.ignoreAppleJunk && isAppleJunkPath(name)) {
+		return os.ErrPermission
+	}
 	tenant, sub, isRoot := splitTenantPath(name)
 	if isRoot {
 		m.log.Warn("refusing to remove multi-tenant root", "path", name)
@@ -162,6 +203,9 @@ func (m *MultiFS) RemoveAll(ctx context.Context, name string) error {
 
 // Rename 仅允许在同一租户内执行移动/重命名，显式拒绝跨租户 MOVE 与针对根/租户根的改名。
 func (m *MultiFS) Rename(ctx context.Context, oldName, newName string) error {
+	if m.readOnly || (m.ignoreAppleJunk && (isAppleJunkPath(oldName) || isAppleJunkPath(newName))) {
+		return os.ErrPermission
+	}
 	oldTenant, oldSub, oldIsRoot := splitTenantPath(oldName)
 	newTenant, newSub, newIsRoot := splitTenantPath(newName)
 
@@ -186,6 +230,9 @@ func (m *MultiFS) Rename(ctx context.Context, oldName, newName string) error {
 
 // Stat 返回根虚拟目录、租户虚拟目录或委托目标租户查询子路径元信息。
 func (m *MultiFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if m.ignoreAppleJunk && isAppleJunkPath(name) {
+		return nil, os.ErrNotExist
+	}
 	tenant, sub, isRoot := splitTenantPath(name)
 	if isRoot {
 		return m.virtualDirInfo("/"), nil
@@ -241,6 +288,18 @@ func NewMultiHandler(prefix string, mfs *MultiFS, log *slog.Logger) http.Handler
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isWebDAVWriteMethod(r.Method) {
+			if mfs.readOnly {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
+			if mfs.ignoreAppleJunk {
+				if sub, ok := stripURLPrefix(r.URL.Path, cleanPrefix); ok && isAppleJunkPath(sub) {
+					http.Error(w, "Forbidden", http.StatusForbidden)
+					return
+				}
+			}
+		}
 		switch r.Method {
 		case "COPY":
 			if handled := handleMultiServerCopy(w, r, mfs, cleanPrefix, log); handled {
@@ -400,6 +459,15 @@ func handleMultiServerCopy(w http.ResponseWriter, r *http.Request, mfs *MultiFS,
 	}
 	w.WriteHeader(http.StatusCreated)
 	return true
+}
+
+func isWebDAVWriteMethod(method string) bool {
+	switch method {
+	case http.MethodPut, http.MethodDelete, "MKCOL", "MOVE", "COPY", "PROPPATCH":
+		return true
+	default:
+		return false
+	}
 }
 
 func splitTenantPath(name string) (tenant string, sub string, isRoot bool) {

@@ -47,6 +47,12 @@ const (
 	// 允许无参数直接走百度 Device Code 授权与官方续期，免去个人用户申请开发者应用。
 	DefaultBaiduClientID     = "NqOMXF6XGhGRIGemsQ9nG0Na"
 	DefaultBaiduClientSecret = "SVT6xpMdLcx6v4aCR4wT8BBOTbzFO8LM"
+	// DefaultReadCacheDir 为 WebDAV 本地磁盘读缓存默认目录，用于持久化保存照片与小文件以加速 Finder 重复读取。
+	DefaultReadCacheDir = "$HOME/.cache/omni-dav/read-cache"
+	// DefaultReadCacheMaxFileSizeMB 限制单文件允许进入磁盘读缓存的默认上限，避免大视频挤爆磁盘缓存。
+	DefaultReadCacheMaxFileSizeMB = 64
+	// DefaultDirCacheTTL 为 WebDAV 目录列表与元信息缓存默认过期时间。
+	DefaultDirCacheTTL = "20s"
 )
 
 // tenantNameRe 约束租户名称仅允许 ASCII 字母/数字开头，后续可含字母、数字、点、下划线或连字符，
@@ -88,11 +94,20 @@ func bootstrapConfigJSONC(tenant string) string {
 // Config 定义 omni-dav 单文件 JSONC 全局配置结构（纯多租户模型，不兼容旧顶层 baidu 字段）。
 type Config struct {
 	Server         ServerConfig            `json:"server"`
+	Cache          CacheConfig             `json:"cache"`
 	TokenStorePath string                  `json:"tokenStorePath"`
 	StatePath      string                  `json:"statePath"`
 	Tenants        map[string]TenantConfig `json:"tenants"`
 	Encryption     EncryptionConfig        `json:"encryption"`
 	Dirs           []DirConfig             `json:"dirs"`
+}
+
+// CacheConfig 控制 WebDAV 读链路缓存（目录元信息 TTL 与本地磁盘文件缓存），用于加速 Finder 看图与缩略图读取。
+type CacheConfig struct {
+	Dir           string `json:"dir"`
+	MaxSizeMB     int    `json:"maxSizeMB"`
+	MaxFileSizeMB int    `json:"maxFileSizeMB"`
+	DirCacheTTL   string `json:"dirCacheTTL"`
 }
 
 // TenantConfig 描述单个租户账号对应的存储后端配置，为后续多账号与多后端扩展提供隔离边界。
@@ -102,11 +117,13 @@ type TenantConfig struct {
 
 // ServerConfig 控制 WebDAV HTTP 网关监听、主机标识与 BasicAuth 鉴权。
 type ServerConfig struct {
-	Listen    string `json:"listen"`
-	DavPrefix string `json:"davPrefix"`
-	Hostname  string `json:"hostname"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
+	Listen          string `json:"listen"`
+	DavPrefix       string `json:"davPrefix"`
+	Hostname        string `json:"hostname"`
+	Username        string `json:"username"`
+	Password        string `json:"password"`
+	ReadOnly        bool   `json:"readOnly"`
+	IgnoreAppleJunk *bool  `json:"ignoreAppleJunk"`
 }
 
 // BaiduConfig 定义百度网盘 OpenAPI 刷新策略、限流参数与上传分片配置。
@@ -314,6 +331,27 @@ func (b BaiduConfig) EffectiveUseOnlineAPI() bool {
 	return *b.UseOnlineAPI
 }
 
+// EffectiveIgnoreAppleJunk 返回是否拦截 macOS Finder 元数据探测文件（缺省为 true，避免无谓消耗网盘 API 配额）。
+func (s ServerConfig) EffectiveIgnoreAppleJunk() bool {
+	if s.IgnoreAppleJunk == nil {
+		return true
+	}
+	return *s.IgnoreAppleJunk
+}
+
+// EffectiveDirCacheTTL 返回目录列表短缓存过期时间；缺省为 20s，配置为 "0s" 时关闭目录缓存。
+func (c CacheConfig) EffectiveDirCacheTTL() time.Duration {
+	raw := strings.TrimSpace(c.DirCacheTTL)
+	if raw == "" {
+		raw = DefaultDirCacheTTL
+	}
+	dur, err := time.ParseDuration(raw)
+	if err != nil || dur < 0 {
+		return 20 * time.Second
+	}
+	return dur
+}
+
 // EffectiveSkipHidden 返回是否默认跳过点号开头的隐藏文件与目录（缺省为 true）。
 func (d DirConfig) EffectiveSkipHidden() bool {
 	if d.SkipHidden == nil {
@@ -415,6 +453,24 @@ func (c *Config) applyDefaultsAndExpand() error {
 		}
 		c.Server.Hostname = strings.TrimSpace(host)
 	}
+	if c.Server.IgnoreAppleJunk == nil {
+		c.Server.IgnoreAppleJunk = boolPtr(true)
+	}
+
+	if strings.TrimSpace(c.Cache.Dir) == "" {
+		c.Cache.Dir = DefaultReadCacheDir
+	}
+	cacheDir, err := expandHomePath(c.Cache.Dir)
+	if err != nil {
+		return fmt.Errorf("expand cache.dir: %w", err)
+	}
+	c.Cache.Dir = cacheDir
+	if c.Cache.MaxSizeMB > 0 && c.Cache.MaxFileSizeMB == 0 {
+		c.Cache.MaxFileSizeMB = min(DefaultReadCacheMaxFileSizeMB, c.Cache.MaxSizeMB)
+	}
+	if strings.TrimSpace(c.Cache.DirCacheTTL) == "" {
+		c.Cache.DirCacheTTL = DefaultDirCacheTTL
+	}
 
 	if strings.TrimSpace(c.TokenStorePath) == "" {
 		c.TokenStorePath = DefaultTokenStorePath
@@ -472,6 +528,9 @@ func (c *Config) Validate() error {
 	}
 
 	if err := validateServer(&c.Server); err != nil {
+		return err
+	}
+	if err := validateCache(&c.Cache); err != nil {
 		return err
 	}
 	if !filepath.IsAbs(c.TokenStorePath) {
@@ -552,6 +611,33 @@ func validateServer(s *ServerConfig) error {
 	}
 	if strings.TrimSpace(s.Hostname) == "" {
 		return errors.New("server.hostname must not be empty")
+	}
+	return nil
+}
+
+func validateCache(c *CacheConfig) error {
+	if c.MaxSizeMB < 0 {
+		return fmt.Errorf("cache.maxSizeMB %d must be >= 0", c.MaxSizeMB)
+	}
+	if c.MaxFileSizeMB < 0 {
+		return fmt.Errorf("cache.maxFileSizeMB %d must be >= 0", c.MaxFileSizeMB)
+	}
+	if c.MaxSizeMB > 0 {
+		if !filepath.IsAbs(c.Dir) {
+			return fmt.Errorf("cache.dir %q must be an absolute path", c.Dir)
+		}
+		if c.MaxFileSizeMB > c.MaxSizeMB {
+			return fmt.Errorf("cache.maxFileSizeMB %d must not exceed cache.maxSizeMB %d", c.MaxFileSizeMB, c.MaxSizeMB)
+		}
+	}
+	if raw := strings.TrimSpace(c.DirCacheTTL); raw != "" {
+		dur, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("cache.dirCacheTTL %q: %w", raw, err)
+		}
+		if dur < 0 {
+			return fmt.Errorf("cache.dirCacheTTL %q must be >= 0", raw)
+		}
 	}
 	return nil
 }

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 常驻 macOS 网关服务：随登录启动、异常退出自动拉起 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.linran.omni-dav</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/bin/omni-dav</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/omni-dav/serve.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/omni-dav/serve.log</string>
+</dict>
+</plist>

@@ -99,8 +99,16 @@ func (c *ListCache) SetList(dirPath string, entries []provider.Entry) {
 
 // GetStat 查询单文件或目录元信息缓存；优先查单项缓存，其次复用未过期的父目录列表缓存。
 func (c *ListCache) GetStat(p string) (*provider.Entry, bool) {
+	entry, found, _ := c.LookupStat(p)
+	return entry, found
+}
+
+// LookupStat 查询单项元信息缓存并支持负向判定：
+// 当父目录列表缓存未过期且目标子项不在其中时，返回 definitivelyMissing=true，
+// 避免 Finder 频繁探测不存在文件（如缩略图/元数据文件）穿透到网盘 Stat API。
+func (c *ListCache) LookupStat(p string) (entry *provider.Entry, found bool, definitivelyMissing bool) {
 	if c == nil || c.ttl <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	key := cleanPOSIX(p)
 	now := c.now()
@@ -109,20 +117,22 @@ func (c *ListCache) GetStat(p string) (*provider.Entry, bool) {
 	if item, ok := c.stats[key]; ok && now.Before(item.expiresAt) {
 		cp := item.entry
 		c.mu.RUnlock()
-		return &cp, true
+		return &cp, true, false
 	}
 	if key != "/" {
 		parent := path.Dir(key)
 		if lItem, ok := c.lists[parent]; ok && now.Before(lItem.expiresAt) {
-			if e, found := lItem.byName[path.Base(key)]; found {
+			if e, exists := lItem.byName[path.Base(key)]; exists {
 				cp := e
 				c.mu.RUnlock()
-				return &cp, true
+				return &cp, true, false
 			}
+			c.mu.RUnlock()
+			return nil, false, true
 		}
 	}
 	c.mu.RUnlock()
-	return nil, false
+	return nil, false, false
 }
 
 // SetStat 写入单项元信息缓存。

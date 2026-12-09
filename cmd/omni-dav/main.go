@@ -274,6 +274,14 @@ func newServeCmd(cfgPath *string, log *slog.Logger) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			log.Info("webdav gateway configured",
+				"listen", deps.cfg.Server.Listen,
+				"davPrefix", deps.cfg.Server.DavPrefix,
+				"readOnly", deps.cfg.Server.ReadOnly,
+				"ignoreAppleJunk", deps.cfg.Server.EffectiveIgnoreAppleJunk(),
+				"dirCacheTTL", deps.cfg.Cache.EffectiveDirCacheTTL().String(),
+				"readCacheMaxMB", deps.cfg.Cache.MaxSizeMB,
+			)
 
 			runCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
@@ -315,6 +323,13 @@ func newServeCmd(cfgPath *string, log *slog.Logger) *cobra.Command {
 
 // buildMultiTenantFS 为配置中的每个租户构造独立 *dav.FS 并聚合为 MultiFS，保证挂载别名与列表缓存在租户间严格隔离。
 func buildMultiTenantFS(cfg *config.Config, providers map[string]provider.StorageProvider, log *slog.Logger) (*dav.MultiFS, error) {
+	readCache, err := dav.NewReadCache(cfg.Cache.Dir, cfg.Cache.MaxSizeMB, cfg.Cache.MaxFileSizeMB, log)
+	if err != nil {
+		return nil, err
+	}
+	dirCacheTTL := cfg.Cache.EffectiveDirCacheTTL()
+	ignoreJunk := cfg.Server.EffectiveIgnoreAppleJunk()
+
 	hostname := cfg.EffectiveHostname()
 	tenantNames := cfg.TenantNames()
 	tenantFSMap := make(map[string]*dav.FS, len(tenantNames))
@@ -327,13 +342,28 @@ func buildMultiTenantFS(cfg *config.Config, providers map[string]provider.Storag
 				RemotePath: cfg.ResolveDirRemotePath(d),
 			})
 		}
-		tfs, err := dav.NewTenantFS(tenant, providers[tenant], hostname, mounts, dav.WithLogger(log))
+		tfs, err := dav.NewTenantFS(
+			tenant,
+			providers[tenant],
+			hostname,
+			mounts,
+			dav.WithLogger(log),
+			dav.WithCacheTTL(dirCacheTTL),
+			dav.WithReadCache(readCache),
+			dav.WithReadOnly(cfg.Server.ReadOnly),
+			dav.WithIgnoreAppleJunk(ignoreJunk),
+		)
 		if err != nil {
 			return nil, err
 		}
 		tenantFSMap[tenant] = tfs
 	}
-	return dav.NewMultiFS(tenantFSMap, log)
+	return dav.NewMultiFS(
+		tenantFSMap,
+		log,
+		dav.WithMultiReadOnly(cfg.Server.ReadOnly),
+		dav.WithMultiIgnoreAppleJunk(ignoreJunk),
+	)
 }
 
 // newPushCmd 执行一次性增量推送，沿用 copy 语义不删除远端多余文件，支持按 --tenant 与目录选择器筛选。
