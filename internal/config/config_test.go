@@ -652,3 +652,307 @@ func TestCacheAndServerDefaultsAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestS3ConfigDefaultsAndParsing(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TEST_S3_AK", "ak-from-env")
+	t.Setenv("TEST_S3_SK", "sk-from-env")
+
+	raw := `{
+		"tenants": {
+			"r2": {
+				"s3": {
+					"endpoint": "https://example.r2.cloudflarestorage.com/",
+					"accessKey": "${TEST_S3_AK}",
+					"secretKey": "${TEST_S3_SK}"
+				}
+			},
+			"lan": {
+				"readOnly": true,
+				"s3": {
+					"endpoint": "http://192.168.1.10:9000",
+					"accessKey": "literal-ak",
+					"secretKey": "literal-sk",
+					"region": "cn-home-1",
+					"bucket": "photos",
+					"prefix": "/2026/archive/",
+					"pathStyle": true,
+					"insecureSkipVerify": true,
+					"connectTimeout": "2s",
+					"responseHeaderTimeout": "10s",
+					"cooldownInitial": "15s",
+					"cooldownMax": "2m",
+					"failureThreshold": 2,
+					"partSizeMB": 32,
+					"uploadThread": 4
+				}
+			},
+			"main": {
+				"readOnly": true,
+				"baidu": {}
+			}
+		}
+	}`
+
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse() unexpected error: %v", err)
+	}
+
+	// 验证 ProviderType 与多桶默认配置。
+	r2 := cfg.Tenants["r2"]
+	if r2.ProviderType() != "s3" {
+		t.Fatalf("r2.ProviderType() = %q, want s3", r2.ProviderType())
+	}
+	if r2.ReadOnly {
+		t.Fatal("r2.ReadOnly = true, want false by default")
+	}
+	if r2.S3 == nil {
+		t.Fatal("r2.S3 is nil")
+	}
+	if r2.S3.Endpoint != "https://example.r2.cloudflarestorage.com" {
+		t.Errorf("r2.Endpoint = %q, want trimmed trailing slash", r2.S3.Endpoint)
+	}
+	if r2.S3.AccessKey != "ak-from-env" || r2.S3.SecretKey != "sk-from-env" {
+		t.Errorf("r2 credentials = %q/%q, want ak-from-env/sk-from-env", r2.S3.AccessKey, r2.S3.SecretKey)
+	}
+	if r2.S3.EffectiveRegion() != "us-east-1" {
+		t.Errorf("r2.EffectiveRegion() = %q, want us-east-1", r2.S3.EffectiveRegion())
+	}
+	if r2.S3.Bucket != "" || r2.S3.Prefix != "" {
+		t.Errorf("r2 bucket/prefix = %q/%q, want empty", r2.S3.Bucket, r2.S3.Prefix)
+	}
+	if r2.S3.PathStyle != nil {
+		t.Errorf("r2.PathStyle = %v, want nil (auto)", *r2.S3.PathStyle)
+	}
+	if r2.S3.EffectiveConnectTimeout() != 3*time.Second {
+		t.Errorf("r2.EffectiveConnectTimeout() = %v, want 3s", r2.S3.EffectiveConnectTimeout())
+	}
+	if r2.S3.EffectiveResponseHeaderTimeout() != 15*time.Second {
+		t.Errorf("r2.EffectiveResponseHeaderTimeout() = %v, want 15s", r2.S3.EffectiveResponseHeaderTimeout())
+	}
+	if r2.S3.EffectiveCooldownInitial() != 30*time.Second {
+		t.Errorf("r2.EffectiveCooldownInitial() = %v, want 30s", r2.S3.EffectiveCooldownInitial())
+	}
+	if r2.S3.EffectiveCooldownMax() != 5*time.Minute {
+		t.Errorf("r2.EffectiveCooldownMax() = %v, want 5m", r2.S3.EffectiveCooldownMax())
+	}
+	if r2.S3.EffectiveFailureThreshold() != 1 || r2.S3.EffectivePartSizeMB() != 16 || r2.S3.EffectiveUploadThread() != 3 {
+		t.Errorf("r2 defaults mismatch: threshold=%d part=%d thread=%d",
+			r2.S3.EffectiveFailureThreshold(), r2.S3.EffectivePartSizeMB(), r2.S3.EffectiveUploadThread())
+	}
+
+	// 验证单桶自定义配置、Prefix 规范化与租户级 ReadOnly。
+	lan := cfg.Tenants["lan"]
+	if !lan.ReadOnly {
+		t.Fatal("lan.ReadOnly = false, want true")
+	}
+	if lan.S3.Prefix != "2026/archive" {
+		t.Errorf("lan.S3.Prefix = %q, want 2026/archive", lan.S3.Prefix)
+	}
+	if lan.S3.PathStyle == nil || !*lan.S3.PathStyle {
+		t.Errorf("lan.S3.PathStyle = %v, want true", lan.S3.PathStyle)
+	}
+	if !lan.S3.InsecureSkipVerify {
+		t.Error("lan.S3.InsecureSkipVerify = false, want true")
+	}
+	if lan.S3.EffectiveConnectTimeout() != 2*time.Second || lan.S3.EffectiveResponseHeaderTimeout() != 10*time.Second {
+		t.Errorf("lan timeouts = %v/%v, want 2s/10s", lan.S3.EffectiveConnectTimeout(), lan.S3.EffectiveResponseHeaderTimeout())
+	}
+	if lan.S3.EffectiveCooldownInitial() != 15*time.Second || lan.S3.EffectiveCooldownMax() != 2*time.Minute {
+		t.Errorf("lan cooldowns = %v/%v, want 15s/2m", lan.S3.EffectiveCooldownInitial(), lan.S3.EffectiveCooldownMax())
+	}
+	if lan.S3.EffectiveFailureThreshold() != 2 || lan.S3.EffectivePartSizeMB() != 32 || lan.S3.EffectiveUploadThread() != 4 {
+		t.Errorf("lan numeric config mismatch: %+v", lan.S3)
+	}
+
+	mainTC := cfg.Tenants["main"]
+	if mainTC.ProviderType() != "baidu" || !mainTC.ReadOnly {
+		t.Errorf("main tenant = type:%q readOnly:%v, want baidu/true", mainTC.ProviderType(), mainTC.ReadOnly)
+	}
+
+	// 空或双配置 TenantConfig 的 ProviderType 必须返回空串。
+	if (config.TenantConfig{}).ProviderType() != "" {
+		t.Fatal("empty TenantConfig.ProviderType() must be empty")
+	}
+	both := config.TenantConfig{Baidu: &config.BaiduConfig{}, S3: &config.S3Config{}}
+	if both.ProviderType() != "" {
+		t.Fatal("conflicting TenantConfig.ProviderType() must be empty")
+	}
+}
+
+func TestS3ConfigValidationAndEnvErrors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("EMPTY_S3_KEY", "")
+
+	cases := []struct {
+		name    string
+		jsonc   string
+		wantErr string
+	}{
+		{
+			name:    "tenant missing both baidu and s3",
+			jsonc:   `{"tenants":{"main":{}}}`,
+			wantErr: "exactly one of baidu or s3",
+		},
+		{
+			name:    "tenant configuring both baidu and s3",
+			jsonc:   `{"tenants":{"main":{"baidu":{},"s3":{"endpoint":"https://s3.example.com"}}}}`,
+			wantErr: "cannot configure both baidu and s3",
+		},
+		{
+			name:    "s3 missing endpoint",
+			jsonc:   `{"tenants":{"s3a":{"s3":{}}}}`,
+			wantErr: "endpoint is required",
+		},
+		{
+			name:    "s3 invalid endpoint scheme",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"ftp://s3.example.com"}}}}`,
+			wantErr: "must use http or https scheme",
+		},
+		{
+			name:    "s3 unset env var in accessKey",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","accessKey":"${UNSET_S3_AK_999}","secretKey":"sk"}}}}`,
+			wantErr: `environment variable "UNSET_S3_AK_999" is unset or empty`,
+		},
+		{
+			name:    "s3 empty env var in secretKey",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","accessKey":"ak","secretKey":"${EMPTY_S3_KEY}"}}}}`,
+			wantErr: `environment variable "EMPTY_S3_KEY" is unset or empty`,
+		},
+		{
+			name:    "s3 unterminated env var ref",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","accessKey":"${BROKEN","secretKey":"sk"}}}}`,
+			wantErr: "unterminated env var reference",
+		},
+		{
+			name:    "s3 invalid env var name",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","accessKey":"${123BAD}","secretKey":"sk"}}}}`,
+			wantErr: "invalid env var name",
+		},
+		{
+			name:    "s3 partial credentials accessKey only",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","accessKey":"ak"}}}}`,
+			wantErr: "must both be set or both be empty",
+		},
+		{
+			name:    "s3 prefix without bucket",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","prefix":"docs"}}}}`,
+			wantErr: "prefix requires tenants.s3a.s3.bucket",
+		},
+		{
+			name:    "s3 prefix with dotdot",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","bucket":"b1","prefix":"a/../b"}}}}`,
+			wantErr: "must not contain '..'",
+		},
+		{
+			name:    "s3 bucket with slash",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","bucket":"a/b"}}}}`,
+			wantErr: "must not contain path separators",
+		},
+		{
+			name:    "s3 invalid connectTimeout",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","connectTimeout":"0s"}}}}`,
+			wantErr: "connectTimeout",
+		},
+		{
+			name:    "s3 invalid responseHeaderTimeout",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","responseHeaderTimeout":"-1s"}}}}`,
+			wantErr: "responseHeaderTimeout",
+		},
+		{
+			name:    "s3 cooldownMax smaller than cooldownInitial",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","cooldownInitial":"1m","cooldownMax":"30s"}}}}`,
+			wantErr: "cooldownMax",
+		},
+		{
+			name:    "s3 negative failureThreshold",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","failureThreshold":-1}}}}`,
+			wantErr: "failureThreshold",
+		},
+		{
+			name:    "s3 partSizeMB below 5MB",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","partSizeMB":4}}}}`,
+			wantErr: "partSizeMB",
+		},
+		{
+			name:    "s3 negative uploadThread",
+			jsonc:   `{"tenants":{"s3a":{"s3":{"endpoint":"https://s3.example.com","uploadThread":-2}}}}`,
+			wantErr: "uploadThread",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := config.Parse([]byte(tc.jsonc))
+			if err == nil {
+				t.Fatalf("Parse() succeeded, want error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Parse() error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCrossPlatformHomePathExpansion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	raw := `{
+		"tokenStorePath": "~/tokens.json",
+		"statePath": "%USERPROFILE%\\AppData\\Local\\omni-dav\\state.json",
+		"cache": {
+			"dir": "~\\cache\\omni-dav"
+		},
+		"tenants": {
+			"main": {"baidu": {}}
+		},
+		"dirs": [
+			{"tenant": "main", "name": "d1", "localPath": "$HOME/a/b"},
+			{"tenant": "main", "name": "d2", "localPath": "${HOME}/c/d"},
+			{"tenant": "main", "name": "d3", "localPath": "~"},
+			{"tenant": "main", "name": "d4", "localPath": "%USERPROFILE%\\docs\\notes"},
+			{"tenant": "main", "name": "d5", "localPath": "%userprofile%/media"}
+		]
+	}`
+
+	cfg, err := config.Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse() failed: %v", err)
+	}
+
+	wantToken := filepath.Join(home, "tokens.json")
+	if cfg.TokenStorePath != wantToken {
+		t.Errorf("TokenStorePath = %q, want %q", cfg.TokenStorePath, wantToken)
+	}
+	wantState := filepath.Join(home, "AppData", "Local", "omni-dav", "state.json")
+	if cfg.StatePath != wantState {
+		t.Errorf("StatePath = %q, want %q", cfg.StatePath, wantState)
+	}
+	wantCache := filepath.Join(home, "cache", "omni-dav")
+	if cfg.Cache.Dir != wantCache {
+		t.Errorf("Cache.Dir = %q, want %q", cfg.Cache.Dir, wantCache)
+	}
+
+	wantDirs := []string{
+		filepath.Join(home, "a", "b"),
+		filepath.Join(home, "c", "d"),
+		filepath.Clean(home),
+		filepath.Join(home, "docs", "notes"),
+		filepath.Join(home, "media"),
+	}
+	for i, want := range wantDirs {
+		if cfg.Dirs[i].LocalPath != want {
+			t.Errorf("Dirs[%d].LocalPath = %q, want %q", i, cfg.Dirs[i].LocalPath, want)
+		}
+	}
+
+	// 验证 ~other/path 不被误展开，按非绝对路径报错。
+	if _, err := config.Parse([]byte(`{"tenants":{"main":{"baidu":{}}},"dirs":[{"tenant":"main","localPath":"~other/notes"}]}`)); err == nil {
+		t.Fatal("expected error for unexpanded ~other/notes")
+	}
+}

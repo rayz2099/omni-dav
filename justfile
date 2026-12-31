@@ -25,6 +25,11 @@ build-windows:
     mkdir -p bin
     GOOS=windows GOARCH=amd64 {{go}} build -trimpath -ldflags="-s -w" -o bin/omni-dav-windows-amd64.exe ./cmd/omni-dav
 
+# 交叉编译 Windows arm64 可执行文件
+build-windows-arm64:
+    mkdir -p bin
+    GOOS=windows GOARCH=arm64 {{go}} build -trimpath -ldflags="-s -w" -o bin/omni-dav-windows-arm64.exe ./cmd/omni-dav
+
 # 编译并安装到 ~/.local/bin；在 macOS 上同步部署 LaunchAgent 自启动配置
 install: build
     mkdir -p "$HOME/.local/bin"

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"omni-dav/internal/config"
+	"omni-dav/internal/provider"
 	"omni-dav/internal/server"
 	"omni-dav/internal/syncer"
 )
@@ -372,5 +373,119 @@ func TestStatusCmd_ErrorsAndWatchLoop(t *testing.T) {
 	}
 	if !strings.Contains(watchOut.String(), "--- ") {
 		t.Fatalf("expected periodic separator in watch output:\n%s", watchOut.String())
+	}
+}
+
+func TestStatusCmd_ProviderBreakersJSONAndTable(t *testing.T) {
+	nullLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	nextRetry := time.Date(2026, 12, 31, 15, 0, 0, 0, time.UTC)
+	rep := statusResponse{
+		StatusReport: sampleStatusReport(),
+		Providers: map[string]provider.BreakerStatus{
+			"intranet": {
+				State:               provider.BreakerOpen,
+				ConsecutiveFailures: 4,
+				RetryAfterSeconds:   20,
+				LastError:           "dial tcp 10.0.0.5:9000: i/o timeout",
+				NextRetryAt:         &nextRetry,
+			},
+			"main": {
+				State:               provider.BreakerClosed,
+				ConsecutiveFailures: 0,
+				RetryAfterSeconds:   0,
+			},
+			"staging": {
+				State:               provider.BreakerHalfOpen,
+				ConsecutiveFailures: 2,
+				RetryAfterSeconds:   5,
+				LastError:           "tls handshake timeout",
+			},
+		},
+	}
+
+	dummyCfg := &config.Config{
+		Server: config.ServerConfig{
+			Listen:    ":0",
+			DavPrefix: "/dav",
+			Hostname:  "lewis",
+		},
+	}
+	davDummy := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv, err := server.New(dummyCfg, davDummy, nullLog, server.WithStatusProvider(func() any { return rep }))
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	cfgFile := writeTestStatusConfig(t, ts.Listener.Addr().String(), "", "")
+
+	// 1. --json 保持向后兼容原有字段并完整输出 providers 熔断状态。
+	var jsonBuf bytes.Buffer
+	rootJSON := newRootCmd(nullLog)
+	rootJSON.SetOut(&jsonBuf)
+	rootJSON.SetErr(&jsonBuf)
+	rootJSON.SetArgs([]string{"--config", cfgFile, "status", "--json"})
+	if err := rootJSON.Execute(); err != nil {
+		t.Fatalf("status --json failed: %v\noutput=%s", err, jsonBuf.String())
+	}
+	var got statusResponse
+	if err := json.Unmarshal(jsonBuf.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal statusResponse: %v\nraw=%s", err, jsonBuf.String())
+	}
+	if got.Hostname != "lewis" || len(got.Dirs) != 3 || len(got.Providers) != 3 {
+		t.Fatalf("unexpected decoded statusResponse: %+v", got)
+	}
+	if got.Providers["intranet"].State != provider.BreakerOpen || got.Providers["intranet"].RetryAfterSeconds != 20 {
+		t.Fatalf("unexpected intranet breaker: %+v", got.Providers["intranet"])
+	}
+
+	// 2. 文本输出应渲染 Providers 表格（含租户名、状态、失败次数、retryAfter、lastError）。
+	var textBuf bytes.Buffer
+	rootText := newRootCmd(nullLog)
+	rootText.SetOut(&textBuf)
+	rootText.SetErr(&textBuf)
+	rootText.SetArgs([]string{"--config", cfgFile, "status"})
+	if err := rootText.Execute(); err != nil {
+		t.Fatalf("status text failed: %v\noutput=%s", err, textBuf.String())
+	}
+	out := textBuf.String()
+	for _, want := range []string{
+		"Providers:",
+		"TENANT",
+		"STATE",
+		"RETRY_AFTER",
+		"LAST_ERROR",
+		"intranet",
+		"open",
+		"20s",
+		"dial tcp 10.0.0.5:9000: i/o timeout",
+		"main",
+		"closed",
+		"staging",
+		"half-open",
+		"5s",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in status text output:\n%s", want, out)
+		}
+	}
+
+	// 3. 按 --tenant 过滤仅保留目标租户的熔断状态（即使该租户无同步目录也能查询）。
+	var filterBuf bytes.Buffer
+	rootFilter := newRootCmd(nullLog)
+	rootFilter.SetOut(&filterBuf)
+	rootFilter.SetErr(&filterBuf)
+	rootFilter.SetArgs([]string{"--config", cfgFile, "status", "--tenant", "intranet"})
+	if err := rootFilter.Execute(); err != nil {
+		t.Fatalf("status --tenant intranet failed: %v\noutput=%s", err, filterBuf.String())
+	}
+	fOut := filterBuf.String()
+	if !strings.Contains(fOut, "intranet") || !strings.Contains(fOut, "open") {
+		t.Fatalf("expected intranet breaker in filtered output:\n%s", fOut)
+	}
+	if strings.Contains(fOut, "staging") {
+		t.Fatalf("did not expect other providers in --tenant intranet output:\n%s", fOut)
 	}
 }

@@ -8,17 +8,27 @@ import (
 	"net"
 	"net/http"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"omni-dav/internal/config"
+	"omni-dav/internal/provider"
 	"omni-dav/internal/syncer"
 )
 
 const statusWatchInterval = 2 * time.Second
+
+// statusResponse 扩展 syncer.StatusReport，在保持原有 JSON 字段 100% 向后兼容的前提下，
+// 可选携带各租户后端存储熔断器实时状态（providers 字段为空时自动省略）。
+type statusResponse struct {
+	syncer.StatusReport
+	Providers map[string]provider.BreakerStatus `json:"providers,omitempty"`
+}
 
 // newStatusCmd 向运行中的 omni-dav 守护进程查询实时同步进度，支持按租户/目录筛选、JSON 输出与周期刷新。
 func newStatusCmd(cfgPath *string) *cobra.Command {
@@ -161,8 +171,8 @@ func pollAndRenderStatus(ctx context.Context, client *http.Client, opt statusRun
 	return renderStatusText(opt.out, rep)
 }
 
-func fetchStatusReport(ctx context.Context, client *http.Client, endpoint, username, password string) (syncer.StatusReport, error) {
-	var rep syncer.StatusReport
+func fetchStatusReport(ctx context.Context, client *http.Client, endpoint, username, password string) (statusResponse, error) {
+	var rep statusResponse
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return rep, fmt.Errorf("status: build request: %w", err)
@@ -193,7 +203,7 @@ func fetchStatusReport(ctx context.Context, client *http.Client, endpoint, usern
 
 // filterStatusReport 按 --tenant 与目录选择器（支持 <tenant>/<dir> 或无歧义裸 <dir>）过滤状态报告；
 // 当裸目录名在多个租户间重复或选择器与 --tenant 冲突时显式报错，禁止静默返回首个匹配项。
-func filterStatusReport(rep syncer.StatusReport, tenantFilter, dirFilter string) (syncer.StatusReport, error) {
+func filterStatusReport(rep statusResponse, tenantFilter, dirFilter string) (statusResponse, error) {
 	tenant := strings.TrimSpace(tenantFilter)
 	dirName := strings.TrimSpace(dirFilter)
 
@@ -219,6 +229,9 @@ func filterStatusReport(rep syncer.StatusReport, tenantFilter, dirFilter string)
 				break
 			}
 		}
+		if _, ok := rep.Providers[tenant]; ok {
+			known = true
+		}
 		filtered := make([]syncer.DirProgress, 0, len(rep.Dirs))
 		for _, dp := range rep.Dirs {
 			if dp.Tenant == tenant {
@@ -231,6 +244,13 @@ func filterStatusReport(rep syncer.StatusReport, tenantFilter, dirFilter string)
 		}
 		rep.Tenants = []string{tenant}
 		rep.Dirs = filtered
+		if len(rep.Providers) > 0 {
+			if bs, ok := rep.Providers[tenant]; ok {
+				rep.Providers = map[string]provider.BreakerStatus{tenant: bs}
+			} else {
+				rep.Providers = nil
+			}
+		}
 	}
 
 	if dirName == "" {
@@ -262,7 +282,7 @@ func filterStatusReport(rep syncer.StatusReport, tenantFilter, dirFilter string)
 	return rep, nil
 }
 
-func renderStatusText(w io.Writer, rep syncer.StatusReport) error {
+func renderStatusText(w io.Writer, rep statusResponse) error {
 	uptime := formatSeconds(rep.UptimeSeconds)
 	tenantsLabel := "-"
 	if len(rep.Tenants) > 0 {
@@ -272,6 +292,11 @@ func renderStatusText(w io.Writer, rep syncer.StatusReport) error {
 		rep.Hostname, tenantsLabel, uptime, rep.QueueLength)
 	if err != nil {
 		return err
+	}
+	if len(rep.Providers) > 0 {
+		if err := renderProviderBreakers(w, rep.Providers); err != nil {
+			return err
+		}
 	}
 	if len(rep.Dirs) == 0 {
 		_, err = fmt.Fprintln(w, "No sync directories configured.")
@@ -345,6 +370,43 @@ func renderStatusText(w io.Writer, rep syncer.StatusReport) error {
 		}
 	}
 	return nil
+}
+
+// renderProviderBreakers 以对齐表格展示各租户后端熔断器状态，便于快速定位内网离线或冷却中的挂载源。
+func renderProviderBreakers(w io.Writer, providers map[string]provider.BreakerStatus) error {
+	names := make([]string, 0, len(providers))
+	for name := range providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	if _, err := fmt.Fprintln(w, "\nProviders:"); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "  TENANT\tSTATE\tFAILURES\tRETRY_AFTER\tLAST_ERROR"); err != nil {
+		return err
+	}
+	for _, name := range names {
+		bs := providers[name]
+		state := string(bs.State)
+		if state == "" {
+			state = "-"
+		}
+		retryAfter := "-"
+		if bs.RetryAfterSeconds > 0 {
+			retryAfter = fmt.Sprintf("%ds", bs.RetryAfterSeconds)
+		}
+		lastErr := "-"
+		if bs.LastError != "" {
+			lastErr = bs.LastError
+		}
+		if _, err := fmt.Fprintf(tw, "  %s\t%s\t%d\t%s\t%s\n",
+			name, state, bs.ConsecutiveFailures, retryAfter, lastErr); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 func formatSeconds(sec int64) string {

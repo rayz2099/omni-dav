@@ -3,7 +3,9 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"time"
 )
 
@@ -14,7 +16,72 @@ var (
 	ErrNotSupported = errors.New("provider: operation not supported")
 	// ErrAlreadyExists 表示目标路径已存在且当前操作不允许覆盖。
 	ErrAlreadyExists = errors.New("provider: path already exists")
+	// ErrUnavailable 表示后端存储暂时不可用（例如内网断连或熔断器处于打开冷却期），调用方应快速失败并向客户端返回 503。
+	ErrUnavailable = errors.New("provider: backend temporarily unavailable")
 )
+
+// UnavailableError 携带后端不可用时的退避提示与底层根因。
+// 通过 Unwrap() []error 同时暴露 ErrUnavailable 哨兵与原始错误，使 errors.Is/errors.As 均可生效。
+type UnavailableError struct {
+	RetryAfter time.Duration
+	Reason     string
+	Err        error
+}
+
+// Error 返回包含不可用原因、建议重试等待时长及底层错误的可读摘要。
+func (e *UnavailableError) Error() string {
+	if e == nil {
+		return ErrUnavailable.Error()
+	}
+	parts := make([]string, 0, 3)
+	if e.Reason != "" {
+		parts = append(parts, e.Reason)
+	}
+	if e.RetryAfter > 0 {
+		parts = append(parts, fmt.Sprintf("retry after %s", e.RetryAfter))
+	}
+	if e.Err != nil {
+		parts = append(parts, e.Err.Error())
+	}
+	if len(parts) == 0 {
+		return ErrUnavailable.Error()
+	}
+	return fmt.Sprintf("%s: %s", ErrUnavailable.Error(), strings.Join(parts, "; "))
+}
+
+// Unwrap 返回哨兵错误 ErrUnavailable 与可选底层错误，兼容标准库 errors.Is 与 errors.As 链式匹配。
+func (e *UnavailableError) Unwrap() []error {
+	if e == nil || e.Err == nil {
+		return []error{ErrUnavailable}
+	}
+	return []error{ErrUnavailable, e.Err}
+}
+
+// BreakerState 表示后端存储熔断器状态，用于快速隔离离线或不可达后端并避免阻塞 WebDAV 挂载点。
+type BreakerState string
+
+const (
+	// BreakerClosed 表示熔断器闭合，请求正常转发至后端存储。
+	BreakerClosed BreakerState = "closed"
+	// BreakerOpen 表示熔断器打开，冷却期内直接返回 ErrUnavailable 拒绝探测。
+	BreakerOpen BreakerState = "open"
+	// BreakerHalfOpen 表示冷却期满进入半开探测状态，允许单次探测请求验证后端恢复。
+	BreakerHalfOpen BreakerState = "half-open"
+)
+
+// BreakerStatus 描述熔断器实时状态快照，供 /healthz 端点与诊断日志输出。
+type BreakerStatus struct {
+	State               BreakerState `json:"state"`
+	ConsecutiveFailures int          `json:"consecutiveFailures"`
+	RetryAfterSeconds   int          `json:"retryAfterSeconds"`
+	LastError           string       `json:"lastError,omitempty"`
+	NextRetryAt         *time.Time   `json:"nextRetryAt,omitempty"`
+}
+
+// HealthReporter 为可选能力接口，支持熔断机制的存储驱动实现该接口后可在 /healthz 中暴露实时健康状态。
+type HealthReporter interface {
+	BreakerStatus() BreakerStatus
+}
 
 // Entry 描述远端存储中的单个文件或目录元信息。
 // 各网盘驱动需将自身返回的私有字段统一映射为该结构，且 Path 必须为剥离驱动根目录前缀后的标准化 POSIX 路径（以 "/" 开头）。

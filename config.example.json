@@ -27,8 +27,9 @@
   "tokenStorePath": "$HOME/.local/share/omni-dav/tokens.json",
   "statePath": "$HOME/.local/share/omni-dav/state.json",
 
-  // 多租户云盘账号配置（至少定义一个租户；租户名仅允许 ^[a-zA-Z0-9][a-zA-Z0-9._-]*$）
-  // TokenStore 中每个租户凭证按 "baidu:<tenant>" 独立隔离存储
+  // 多租户存储后端配置（至少定义一个租户；租户名仅允许 ^[a-zA-Z0-9][a-zA-Z0-9._-]*$）
+  // 每个租户必须且仅能配置一种后端（baidu 或 s3），并可通过 readOnly 单独控制租户级只读
+  // 百度租户凭证在 TokenStore 中按 "baidu:<tenant>" 独立隔离存储
   "tenants": {
     "main": {
       "baidu": {
@@ -47,6 +48,58 @@
         "downloadUA": "pan.baidu.com",
       },
     },
+
+    /*
+     * 公网 S3 兼容对象存储示例（多 Bucket 根目录模式：bucket 留空时挂载点根目录通过 ListBuckets 列出所有桶）：
+     * 凭证支持 ${ENV_VAR} 环境变量严格展开，引用的环境变量未设置或为空时启动阶段立即报错。
+     *
+     * "r2-all": {
+     *   "s3": {
+     *     "endpoint": "https://<account-id>.r2.cloudflarestorage.com",
+     *     "accessKey": "${R2_ACCESS_KEY}",
+     *     "secretKey": "${R2_SECRET_KEY}",
+     *     "region": "auto",
+     *     // "bucket": "", // 留空 = 多桶模式；填写具体桶名 = 单桶模式
+     *     // "prefix": "", // 仅在配置 bucket 时有效，自动规范化首尾斜杠
+     *     // "pathStyle": true, // 省略/null=自动，true=path-style，false=virtual-host-style
+     *     "partSizeMB": 16,
+     *     "uploadThread": 3,
+     *   },
+     * },
+     *
+     * 公网 S3 单 Bucket + 前缀 + 租户级只读示例：
+     *
+     * "s3-archive": {
+     *   "readOnly": true,
+     *   "s3": {
+     *     "endpoint": "https://s3.us-east-1.amazonaws.com",
+     *     "accessKey": "${AWS_ACCESS_KEY_ID}",
+     *     "secretKey": "${AWS_SECRET_ACCESS_KEY}",
+     *     "region": "us-east-1",
+     *     "bucket": "my-archive-bucket",
+     *     "prefix": "backups/2026",
+     *     "pathStyle": false,
+     *   },
+     * },
+     *
+     * 内网自建 S3 / MinIO / Ceph RGW 示例（短超时 + 快速熔断，断网或内网不可达时秒级返回 503，不阻塞其他租户）：
+     *
+     * "lan-minio": {
+     *   "s3": {
+     *     "endpoint": "http://192.168.1.10:9000",
+     *     "accessKey": "${LAN_MINIO_ACCESS_KEY}",
+     *     "secretKey": "${LAN_MINIO_SECRET_KEY}",
+     *     "region": "us-east-1",
+     *     "pathStyle": true,
+     *     "insecureSkipVerify": false,
+     *     "connectTimeout": "2s",
+     *     "responseHeaderTimeout": "10s",
+     *     "cooldownInitial": "15s",
+     *     "cooldownMax": "2m",
+     *     "failureThreshold": 1,
+     *   },
+     * },
+     */
   },
 
   "encryption": {

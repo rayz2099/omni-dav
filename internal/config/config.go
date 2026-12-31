@@ -110,9 +110,24 @@ type CacheConfig struct {
 	DirCacheTTL   string `json:"dirCacheTTL"`
 }
 
-// TenantConfig 描述单个租户账号对应的存储后端配置，为后续多账号与多后端扩展提供隔离边界。
+// TenantConfig 描述单个租户账号对应的存储后端配置与权限边界。
+// 每个租户必须且仅能配置一种存储后端（baidu 或 s3），通过指针判空保证互斥校验无歧义。
 type TenantConfig struct {
-	Baidu BaiduConfig `json:"baidu"`
+	Baidu    *BaiduConfig `json:"baidu,omitempty"`
+	S3       *S3Config    `json:"s3,omitempty"`
+	ReadOnly bool         `json:"readOnly,omitempty"`
+}
+
+// ProviderType 返回该租户配置的存储后端类型（"baidu" 或 "s3"）；未配置或冲突时返回空字符串。
+func (t TenantConfig) ProviderType() string {
+	switch {
+	case t.Baidu != nil && t.S3 == nil:
+		return "baidu"
+	case t.S3 != nil && t.Baidu == nil:
+		return "s3"
+	default:
+		return ""
+	}
 }
 
 // ServerConfig 控制 WebDAV HTTP 网关监听、主机标识与 BasicAuth 鉴权。
@@ -490,8 +505,16 @@ func (c *Config) applyDefaultsAndExpand() error {
 	}
 	c.StatePath = statePath
 
-	for name, tc := range c.Tenants {
-		applyBaiduDefaults(&tc.Baidu)
+	for _, name := range c.TenantNames() {
+		tc := c.Tenants[name]
+		if tc.Baidu != nil {
+			applyBaiduDefaults(tc.Baidu)
+		}
+		if tc.S3 != nil {
+			if err := applyS3DefaultsAndExpand(name, tc.S3); err != nil {
+				return err
+			}
+		}
 		c.Tenants[name] = tc
 	}
 
@@ -589,8 +612,19 @@ func (c *Config) validateTenants() error {
 			return fmt.Errorf("tenants[%q]: %w", name, err)
 		}
 		tc := c.Tenants[name]
-		if err := validateBaidu(name, &tc.Baidu); err != nil {
-			return err
+		switch {
+		case tc.Baidu != nil && tc.S3 != nil:
+			return fmt.Errorf("tenants.%s: cannot configure both baidu and s3", name)
+		case tc.Baidu == nil && tc.S3 == nil:
+			return fmt.Errorf("tenants.%s: exactly one of baidu or s3 must be configured", name)
+		case tc.Baidu != nil:
+			if err := validateBaidu(name, tc.Baidu); err != nil {
+				return err
+			}
+		case tc.S3 != nil:
+			if err := validateS3(name, tc.S3); err != nil {
+				return err
+			}
 		}
 		c.Tenants[name] = tc
 	}
@@ -796,40 +830,6 @@ func validateHTTPURL(raw, field string) error {
 		return fmt.Errorf("%s %q must use http or https scheme", field, raw)
 	}
 	return nil
-}
-
-// expandHomePath 仅展开前缀形式的 $HOME 与 ${HOME}，避免意外替换其他未声明的环境变量。
-func expandHomePath(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
-	}
-	switch {
-	case trimmed == "$HOME" || trimmed == "${HOME}":
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", fmt.Errorf("cannot resolve HOME: %w", err)
-		}
-		return filepath.Clean(home), nil
-	case strings.HasPrefix(trimmed, "$HOME/"):
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", fmt.Errorf("cannot resolve HOME: %w", err)
-		}
-		rel := trimmed[len("$HOME/"):]
-		joined := filepath.Join(home, rel)
-		return filepath.Clean(joined), nil
-	case strings.HasPrefix(trimmed, "${HOME}/"):
-		home, err := os.UserHomeDir()
-		if err != nil || home == "" {
-			return "", fmt.Errorf("cannot resolve HOME: %w", err)
-		}
-		rel := trimmed[len("${HOME}/"):]
-		joined := filepath.Join(home, rel)
-		return filepath.Clean(joined), nil
-	default:
-		return filepath.Clean(trimmed), nil
-	}
 }
 
 func cleanPOSIXPath(p string) string {

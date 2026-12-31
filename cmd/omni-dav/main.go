@@ -20,6 +20,7 @@ import (
 	"omni-dav/internal/dav"
 	"omni-dav/internal/provider"
 	"omni-dav/internal/provider/baidu"
+	"omni-dav/internal/provider/s3"
 	"omni-dav/internal/server"
 	"omni-dav/internal/store"
 	"omni-dav/internal/syncer"
@@ -69,32 +70,28 @@ type runtimeDeps struct {
 	state     *syncer.StateStore
 }
 
-// loadRuntimeDeps 按配置初始化共享凭证存储、各租户百度后端与状态索引；
-// initProvider 为 true 时在启动期逐租户校验登录态并探测 VIP 分片，任一租户失败即快速终止。
+// loadRuntimeDeps 按配置初始化凭证存储、各租户存储后端（Baidu / S3）与状态索引；
+// initProvider 为 true 时在启动期仅对需要 OAuth 验活的 Baidu 租户执行 Init，S3 租户保持被动连接避免内网离线阻塞启动。
 func loadRuntimeDeps(ctx context.Context, cfgPath string, log *slog.Logger, initProvider bool) (*runtimeDeps, error) {
 	cfg, err := loadConfigWithKey(cfgPath, log)
 	if err != nil {
 		return nil, err
 	}
-	ts, err := store.NewTokenStore(cfg.TokenStorePath, store.WithLogger(log))
-	if err != nil {
-		return nil, err
+
+	var ts *store.TokenStore
+	for _, tenant := range cfg.TenantNames() {
+		if cfg.Tenants[tenant].Baidu != nil {
+			ts, err = store.NewTokenStore(cfg.TokenStorePath, store.WithLogger(log))
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
 	}
 
-	tenantNames := cfg.TenantNames()
-	providers := make(map[string]provider.StorageProvider, len(tenantNames))
-	for _, tenant := range tenantNames {
-		tCfg := cfg.Tenants[tenant]
-		prov, pErr := baidu.NewProvider(tenant, tCfg.Baidu, ts, baidu.WithLogger(log))
-		if pErr != nil {
-			return nil, fmt.Errorf("create baidu provider for tenant %q: %w", tenant, pErr)
-		}
-		if initProvider {
-			if iErr := prov.Init(ctx); iErr != nil {
-				return nil, fmt.Errorf("init baidu provider for tenant %q (if unauthenticated, run 'omni-dav auth --tenant %s' first): %w", tenant, tenant, iErr)
-			}
-		}
-		providers[tenant] = prov
+	providers, err := buildProviders(ctx, cfg, ts, log, initProvider)
+	if err != nil {
+		return nil, err
 	}
 
 	st, err := syncer.NewStateStore(cfg.StatePath)
@@ -107,6 +104,55 @@ func loadRuntimeDeps(ctx context.Context, cfgPath string, log *slog.Logger, init
 		providers: providers,
 		state:     st,
 	}, nil
+}
+
+// buildProviders 按租户配置分发构造 Baidu 或 S3 存储后端；所有未知/空配置显式报错，不做静默降级。
+func buildProviders(ctx context.Context, cfg *config.Config, ts *store.TokenStore, log *slog.Logger, initProvider bool) (map[string]provider.StorageProvider, error) {
+	tenantNames := cfg.TenantNames()
+	providers := make(map[string]provider.StorageProvider, len(tenantNames))
+	for _, tenant := range tenantNames {
+		tCfg := cfg.Tenants[tenant]
+		switch {
+		case tCfg.Baidu != nil:
+			prov, pErr := baidu.NewProvider(tenant, *tCfg.Baidu, ts, baidu.WithLogger(log))
+			if pErr != nil {
+				return nil, fmt.Errorf("create baidu provider for tenant %q: %w", tenant, pErr)
+			}
+			if initProvider {
+				if iErr := prov.Init(ctx); iErr != nil {
+					return nil, fmt.Errorf("init baidu provider for tenant %q (if unauthenticated, run 'omni-dav auth --tenant %s' first): %w", tenant, tenant, iErr)
+				}
+			}
+			providers[tenant] = prov
+		case tCfg.S3 != nil:
+			// S3 后端采用被动熔断机制，启动期不主动探测网络以确保内网离线时网关仍可秒级拉起。
+			prov, pErr := s3.New(*tCfg.S3, log)
+			if pErr != nil {
+				return nil, fmt.Errorf("create s3 provider for tenant %q: %w", tenant, pErr)
+			}
+			providers[tenant] = prov
+		default:
+			return nil, fmt.Errorf("tenant %q has no supported storage provider configured", tenant)
+		}
+	}
+	return providers, nil
+}
+
+// collectProviderBreakers 收集所有实现 provider.HealthReporter 的租户熔断器快照，供 /status 端点统一暴露。
+func collectProviderBreakers(providers map[string]provider.StorageProvider) map[string]provider.BreakerStatus {
+	if len(providers) == 0 {
+		return nil
+	}
+	out := make(map[string]provider.BreakerStatus)
+	for tenant, prov := range providers {
+		if hr, ok := prov.(provider.HealthReporter); ok {
+			out[tenant] = hr.BreakerStatus()
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 type authProvider interface {
@@ -152,12 +198,18 @@ func newAuthCmd(cfgPath *string, log *slog.Logger) *cobra.Command {
 				avail := strings.Join(cfg.TenantNames(), ", ")
 				return fmt.Errorf("tenant %q is not defined in config (available: %s); add it under \"tenants\" before running auth", cleanTenant, avail)
 			}
+			if tCfg.S3 != nil {
+				return fmt.Errorf("tenant %q is an S3 tenant: configure accessKey/secretKey (or ${ENV_VAR}) in config; OAuth device auth is not needed", cleanTenant)
+			}
+			if tCfg.Baidu == nil {
+				return fmt.Errorf("tenant %q does not use Baidu Netdisk and does not support OAuth auth", cleanTenant)
+			}
 
 			ts, err := store.NewTokenStore(cfg.TokenStorePath, store.WithLogger(log))
 			if err != nil {
 				return err
 			}
-			prov, err := baidu.NewProvider(cleanTenant, tCfg.Baidu, ts, baidu.WithLogger(log))
+			prov, err := baidu.NewProvider(cleanTenant, *tCfg.Baidu, ts, baidu.WithLogger(log))
 			if err != nil {
 				return err
 			}
@@ -266,9 +318,12 @@ func newServeCmd(cfgPath *string, log *slog.Logger) *cobra.Command {
 				return err
 			}
 
-			// 将同步器进度快照注入 HTTP 服务，使 /status 无需额外 IPC 即可实时读取运行状态。
+			// 将同步器进度快照与各租户熔断器状态注入 HTTP 服务，使 /status 无需额外 IPC 即可实时观测。
 			statusOpt := server.WithStatusProvider(func() any {
-				return syncEng.Status()
+				return statusResponse{
+					StatusReport: syncEng.Status(),
+					Providers:    collectProviderBreakers(deps.providers),
+				}
 			})
 			srv, err := server.New(deps.cfg, davHandler, log, statusOpt)
 			if err != nil {
@@ -334,6 +389,7 @@ func buildMultiTenantFS(cfg *config.Config, providers map[string]provider.Storag
 	tenantNames := cfg.TenantNames()
 	tenantFSMap := make(map[string]*dav.FS, len(tenantNames))
 	for _, tenant := range tenantNames {
+		tCfg := cfg.Tenants[tenant]
 		dirs := cfg.DirsForTenant(tenant)
 		mounts := make([]dav.DirMount, 0, len(dirs))
 		for _, d := range dirs {
@@ -350,7 +406,7 @@ func buildMultiTenantFS(cfg *config.Config, providers map[string]provider.Storag
 			dav.WithLogger(log),
 			dav.WithCacheTTL(dirCacheTTL),
 			dav.WithReadCache(readCache),
-			dav.WithReadOnly(cfg.Server.ReadOnly),
+			dav.WithReadOnly(cfg.Server.ReadOnly || tCfg.ReadOnly),
 			dav.WithIgnoreAppleJunk(ignoreJunk),
 		)
 		if err != nil {

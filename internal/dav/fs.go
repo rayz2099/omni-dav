@@ -152,6 +152,14 @@ func (f *FS) Tenant() string {
 	return f.tenant
 }
 
+// ReadOnly 返回当前租户文件系统是否处于只读模式。
+func (f *FS) ReadOnly() bool {
+	if f == nil {
+		return false
+	}
+	return f.readOnly
+}
+
 // InvalidateCache 供后台同步引擎在上传完成后主动失效对应远端路径缓存，确保 WebDAV 视图即时一致。
 func (f *FS) InvalidateCache(remotePath string) {
 	if f == nil || f.cache == nil {
@@ -222,7 +230,7 @@ func (f *FS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
 		return os.ErrNotExist
 	case pathMountRoot, pathProvider:
 		if err := f.prov.Mkdir(ctx, res.remotePath); err != nil {
-			return mapProviderErr(err)
+			return mapProviderErr(ctx, err)
 		}
 		f.cache.Invalidate(res.remotePath)
 		return nil
@@ -245,7 +253,7 @@ func (f *FS) RemoveAll(ctx context.Context, name string) error {
 		return os.ErrNotExist
 	case pathProvider:
 		if err := f.prov.Remove(ctx, res.remotePath); err != nil {
-			return mapProviderErr(err)
+			return mapProviderErr(ctx, err)
 		}
 		f.cache.Invalidate(res.remotePath)
 		return nil
@@ -268,7 +276,7 @@ func (f *FS) Rename(ctx context.Context, oldName, newName string) error {
 		return os.ErrPermission
 	}
 	if err := f.prov.Move(ctx, src.remotePath, dst.remotePath); err != nil {
-		return mapProviderErr(err)
+		return mapProviderErr(ctx, err)
 	}
 	f.cache.InvalidateMove(src.remotePath, dst.remotePath)
 	return nil
@@ -294,7 +302,7 @@ func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 			return f.virtualDirInfo(res.mount.Name), nil
 		}
 		if err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		cp := *entry
 		cp.Name = res.mount.Name
@@ -302,7 +310,7 @@ func (f *FS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 	case pathProvider:
 		entry, err := f.statProvider(ctx, res.remotePath)
 		if err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		return &davFileInfo{entry: *entry}, nil
 	default:
@@ -341,13 +349,13 @@ func (f *FS) openWriteFile(ctx context.Context, res resolvedPath) (webdav.File, 
 	parent := path.Dir(res.remotePath)
 	if res.mount.RemotePath != "" && parent == res.mount.RemotePath {
 		if err := f.prov.Mkdir(ctx, res.mount.RemotePath); err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		f.cache.Invalidate(res.mount.RemotePath)
 	} else if parent != "/" {
 		pEntry, err := f.statProvider(ctx, parent)
 		if err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		if !pEntry.IsDir {
 			return nil, os.ErrNotExist
@@ -372,7 +380,7 @@ func (f *FS) openReadFile(ctx context.Context, res resolvedPath) (webdav.File, e
 	case pathVirtualRoot:
 		remoteEntries, err := f.listOptionalProvider(ctx, "/")
 		if err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		primary := []os.FileInfo{f.virtualDirInfo(f.hostname)}
 		children := mergeDirInfos(primary, remoteEntries)
@@ -393,7 +401,7 @@ func (f *FS) openReadFile(ctx context.Context, res resolvedPath) (webdav.File, e
 			return newVirtualDirFile(f.virtualDirInfo(res.mount.Name), nil), nil
 		}
 		if err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		cp := *entry
 		cp.Name = res.mount.Name
@@ -404,7 +412,7 @@ func (f *FS) openReadFile(ctx context.Context, res resolvedPath) (webdav.File, e
 	case pathProvider:
 		entry, err := f.statProvider(ctx, res.remotePath)
 		if err != nil {
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(ctx, err)
 		}
 		return &davReadFile{ctx: ctx, fs: f, entry: *entry, remotePath: res.remotePath}, nil
 	default:
@@ -488,9 +496,14 @@ func (f *FS) virtualDirInfo(name string) os.FileInfo {
 	}
 }
 
-func mapProviderErr(err error) error {
+// mapProviderErr 将存储驱动错误映射为 os 标准错误，并同步向请求上下文登记后端不可用异常以便 HTTP 层返回 503。
+func mapProviderErr(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
+	}
+	if errors.Is(err, provider.ErrUnavailable) {
+		recordUnavailable(ctx, err)
+		return err
 	}
 	if errors.Is(err, provider.ErrNotFound) {
 		return os.ErrNotExist
@@ -547,11 +560,11 @@ func newVirtualDirFile(info os.FileInfo, children []os.FileInfo) *virtualDirFile
 	return &virtualDirFile{info: info, children: children}
 }
 
-func (d *virtualDirFile) Read([]byte) (int, error)         { return 0, os.ErrInvalid }
-func (d *virtualDirFile) Write([]byte) (int, error)        { return 0, os.ErrPermission }
-func (d *virtualDirFile) Seek(int64, int) (int64, error)   { return 0, os.ErrInvalid }
-func (d *virtualDirFile) Close() error                     { return nil }
-func (d *virtualDirFile) Stat() (os.FileInfo, error)       { return d.info, nil }
+func (d *virtualDirFile) Read([]byte) (int, error)       { return 0, os.ErrInvalid }
+func (d *virtualDirFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
+func (d *virtualDirFile) Seek(int64, int) (int64, error) { return 0, os.ErrInvalid }
+func (d *virtualDirFile) Close() error                   { return nil }
+func (d *virtualDirFile) Stat() (os.FileInfo, error)     { return d.info, nil }
 func (d *virtualDirFile) Readdir(count int) ([]os.FileInfo, error) {
 	return sliceDirInfos(d.children, &d.pos, count)
 }
@@ -596,7 +609,7 @@ func (f *davReadFile) Readdir(count int) ([]os.FileInfo, error) {
 				f.dirLoaded = true
 				return sliceDirInfos(f.dirInfos, &f.dirPos, count)
 			}
-			return nil, mapProviderErr(err)
+			return nil, mapProviderErr(f.ctx, err)
 		}
 		infos := make([]os.FileInfo, 0, len(entries))
 		for _, e := range entries {
@@ -654,7 +667,7 @@ func (f *davReadFile) Read(p []byte) (int, error) {
 			return rc, openErr
 		})
 		if err != nil {
-			return 0, mapProviderErr(err)
+			return 0, mapProviderErr(f.ctx, err)
 		}
 		if cached && lf != nil {
 			if f.offset > 0 {
@@ -675,7 +688,7 @@ func (f *davReadFile) Read(p []byte) (int, error) {
 	if f.reader == nil {
 		rc, _, err := f.fs.prov.Open(f.ctx, f.remotePath, f.offset, -1)
 		if err != nil {
-			return 0, mapProviderErr(err)
+			return 0, mapProviderErr(f.ctx, err)
 		}
 		f.reader = rc
 		f.streamAt = f.offset
@@ -712,9 +725,9 @@ type davWriteFile struct {
 	closed     bool
 }
 
-func (f *davWriteFile) Read([]byte) (int, error)               { return 0, os.ErrInvalid }
-func (f *davWriteFile) Seek(int64, int) (int64, error)         { return 0, os.ErrInvalid }
-func (f *davWriteFile) Readdir(int) ([]os.FileInfo, error)     { return nil, os.ErrInvalid }
+func (f *davWriteFile) Read([]byte) (int, error)           { return 0, os.ErrInvalid }
+func (f *davWriteFile) Seek(int64, int) (int64, error)     { return 0, os.ErrInvalid }
+func (f *davWriteFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
 
 func (f *davWriteFile) Write(p []byte) (int, error) {
 	if f.closed {
@@ -759,7 +772,7 @@ func (f *davWriteFile) Close() error {
 
 	if _, err := f.fs.prov.Put(f.ctx, f.remotePath, f.tmp, info.Size(), info.ModTime()); err != nil {
 		f.fs.log.Error("webdav put upload failed", "path", f.remotePath, "err", err)
-		return mapProviderErr(err)
+		return mapProviderErr(f.ctx, err)
 	}
 	f.fs.cache.Invalidate(f.remotePath)
 	return nil

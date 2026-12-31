@@ -1,15 +1,19 @@
 package dav
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/net/webdav"
@@ -168,12 +172,14 @@ func (m *MultiFS) OpenFile(ctx context.Context, name string, flag int, perm os.F
 		if isWrite {
 			return nil, os.ErrPermission
 		}
-		inner, err := tfs.OpenFile(ctx, "/", flag, perm)
-		if err != nil {
-			return nil, err
-		}
+		// 延迟打开底层租户根目录直到 Readdir 被真正调用：
+		// x/net/webdav 在 PROPFIND /dav/ (Depth: 1) 遍历子项时会 OpenFile("/<tenant>") 仅做 Stat/属性探测，
+		// 若此处急切触发后端 Stat/List，单个离线或熔断租户将拖垮根挂载点列举。
 		return &tenantRootFile{
-			File: inner,
+			ctx:  ctx,
+			tfs:  tfs,
+			flag: flag,
+			perm: perm,
 			info: m.virtualDirInfo(tenant),
 		}, nil
 	}
@@ -257,17 +263,49 @@ func (m *MultiFS) virtualDirInfo(name string) os.FileInfo {
 	}
 }
 
-// tenantRootFile 包装租户根打开句柄，使其 Stat 返回租户名而非底层 "/"，确保 PROPFIND displayname 准确。
+// tenantRootFile 懒加载包装租户根打开句柄：Stat 直接返回虚拟租户目录元信息而不触发后端请求，
+// 仅在真正调用 Readdir 时才打开底层 *FS 根目录，确保 /dav/ 根列举与离线租户彻底隔离。
 type tenantRootFile struct {
-	webdav.File
-	info os.FileInfo
+	ctx   context.Context
+	tfs   *FS
+	flag  int
+	perm  os.FileMode
+	info  os.FileInfo
+	inner webdav.File
 }
 
 func (f *tenantRootFile) Stat() (os.FileInfo, error) {
 	return f.info, nil
 }
 
-// NewMultiHandler 构建多租户 WebDAV HTTP 处理器：拦截 COPY 以优先执行同租户服务端直拷，并显式拒绝跨租户 COPY（403）。
+func (f *tenantRootFile) Read([]byte) (int, error)       { return 0, os.ErrInvalid }
+func (f *tenantRootFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
+func (f *tenantRootFile) Seek(int64, int) (int64, error) { return 0, os.ErrInvalid }
+
+func (f *tenantRootFile) Readdir(count int) ([]os.FileInfo, error) {
+	if f.inner == nil {
+		inner, err := f.tfs.OpenFile(f.ctx, "/", f.flag, f.perm)
+		if err != nil {
+			return nil, err
+		}
+		f.inner = inner
+	}
+	return f.inner.Readdir(count)
+}
+
+func (f *tenantRootFile) Close() error {
+	if f.inner == nil {
+		return nil
+	}
+	err := f.inner.Close()
+	f.inner = nil
+	return err
+}
+
+// NewMultiHandler 构建多租户 WebDAV HTTP 处理器：
+// 1. 在进入 webdav.Handler 前强制执行全局/单租户只读与 Apple 元数据过滤；
+// 2. 拦截 COPY/MOVE 防止跨租户越界并优先执行同租户服务端直拷；
+// 3. 将底层 provider.ErrUnavailable 统一转换为 HTTP 503 Service Unavailable + Retry-After，避免 x/net/webdav 误报 404/405/500。
 func NewMultiHandler(prefix string, mfs *MultiFS, log *slog.Logger) http.Handler {
 	if log == nil {
 		log = slog.Default()
@@ -282,6 +320,11 @@ func NewMultiHandler(prefix string, mfs *MultiFS, log *slog.Logger) http.Handler
 		LockSystem: webdav.NewMemLS(),
 		Logger: func(r *http.Request, err error) {
 			if err != nil && !os.IsNotExist(err) {
+				if errors.Is(err, provider.ErrUnavailable) {
+					recordUnavailable(r.Context(), err)
+					log.Warn("webdav backend unavailable", "method", r.Method, "path", r.URL.Path, "err", err)
+					return
+				}
 				log.Error("webdav request failed", "method", r.Method, "path", r.URL.Path, "err", err)
 			}
 		},
@@ -293,10 +336,17 @@ func NewMultiHandler(prefix string, mfs *MultiFS, log *slog.Logger) http.Handler
 				http.Error(w, "Forbidden", http.StatusForbidden)
 				return
 			}
-			if mfs.ignoreAppleJunk {
-				if sub, ok := stripURLPrefix(r.URL.Path, cleanPrefix); ok && isAppleJunkPath(sub) {
+			if sub, ok := stripURLPrefix(r.URL.Path, cleanPrefix); ok {
+				if mfs.ignoreAppleJunk && isAppleJunkPath(sub) {
 					http.Error(w, "Forbidden", http.StatusForbidden)
 					return
+				}
+				tenant, _, isRoot := splitTenantPath(sub)
+				if !isRoot {
+					if tfs, exists := mfs.tenants[tenant]; exists && tfs.readOnly {
+						http.Error(w, "Forbidden", http.StatusForbidden)
+						return
+					}
 				}
 			}
 		}
@@ -310,7 +360,15 @@ func NewMultiHandler(prefix string, mfs *MultiFS, log *slog.Logger) http.Handler
 				return
 			}
 		}
-		inner.ServeHTTP(w, r)
+
+		ctx, rec := withUnavailableRecorder(r.Context())
+		req := r.WithContext(ctx)
+		// PROPFIND/PROPPATCH 响应体为轻量 XML，缓冲后可在遍历中途触发 ErrUnavailable 时整包丢弃并干净返回 503；
+		// GET/PUT 等数据流方法严禁缓冲响应体，仅在写响应头前拦截错误状态。
+		bufMode := r.Method == "PROPFIND" || r.Method == "PROPPATCH"
+		rw := newUnavailableResponseWriter(w, rec, bufMode)
+		inner.ServeHTTP(rw, req)
+		rw.finish(r)
 	})
 }
 
@@ -397,6 +455,10 @@ func handleMultiServerCopy(w http.ResponseWriter, r *http.Request, mfs *MultiFS,
 		http.Error(w, "Not Found", http.StatusNotFound)
 		return true
 	}
+	if mfs.readOnly || tfs.readOnly {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return true
+	}
 
 	rawDepth := r.Header.Get("Depth")
 	trimDepth := strings.TrimSpace(rawDepth)
@@ -420,6 +482,11 @@ func handleMultiServerCopy(w http.ResponseWriter, r *http.Request, mfs *MultiFS,
 	_, statErr := tfs.statProvider(ctx, dstRes.remotePath)
 	dstExists := statErr == nil
 	if statErr != nil && !errors.Is(statErr, provider.ErrNotFound) {
+		if errors.Is(statErr, provider.ErrUnavailable) {
+			log.Warn("webdav copy destination backend unavailable", "tenant", srcTenant, "dst", dstRes.remotePath, "err", statErr)
+			writeServiceUnavailable(w, r, statErr)
+			return true
+		}
 		log.Error("webdav copy stat destination failed", "tenant", srcTenant, "dst", dstRes.remotePath, "err", statErr)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		return true
@@ -430,6 +497,11 @@ func handleMultiServerCopy(w http.ResponseWriter, r *http.Request, mfs *MultiFS,
 	}
 
 	if err := tfs.prov.Copy(ctx, srcRes.remotePath, dstRes.remotePath); err != nil {
+		if errors.Is(err, provider.ErrUnavailable) {
+			log.Warn("webdav copy backend unavailable", "tenant", srcTenant, "src", srcRes.remotePath, "dst", dstRes.remotePath, "err", err)
+			writeServiceUnavailable(w, r, err)
+			return true
+		}
 		if errors.Is(err, provider.ErrNotSupported) {
 			// 当驱动不支持同租户服务端直拷时，记录日志并交由标准 WebDAV 流式复制处理。
 			log.Info("provider copy unsupported, delegating to stream copy",
@@ -494,4 +566,166 @@ func stripURLPrefix(rawPath string, prefix string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+type unavailableCtxKey struct{}
+
+// unavailableRecorder 挂载在单次 WebDAV 请求上下文中，用于捕获底层存储返回的 provider.ErrUnavailable。
+type unavailableRecorder struct {
+	mu  sync.Mutex
+	err error
+}
+
+func withUnavailableRecorder(ctx context.Context) (context.Context, *unavailableRecorder) {
+	rec := &unavailableRecorder{}
+	return context.WithValue(ctx, unavailableCtxKey{}, rec), rec
+}
+
+func recordUnavailable(ctx context.Context, err error) {
+	if ctx == nil || !errors.Is(err, provider.ErrUnavailable) {
+		return
+	}
+	rec, ok := ctx.Value(unavailableCtxKey{}).(*unavailableRecorder)
+	if !ok || rec == nil {
+		return
+	}
+	rec.mu.Lock()
+	if rec.err == nil {
+		rec.err = err
+	}
+	rec.mu.Unlock()
+}
+
+func (r *unavailableRecorder) Err() error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.err
+}
+
+// unavailableResponseWriter 拦截 x/net/webdav 针对未知错误默认写出的 404/405/500 状态码，
+// 并在 PROPFIND/PROPPATCH 模式下缓冲 XML 响应体，防止遍历中途熔断导致客户端收到残缺 207 响应。
+type unavailableResponseWriter struct {
+	w           http.ResponseWriter
+	rec         *unavailableRecorder
+	bufferMode  bool
+	hdr         http.Header
+	buf         bytes.Buffer
+	status      int
+	wroteHeader bool
+	suppressed  bool
+}
+
+func newUnavailableResponseWriter(w http.ResponseWriter, rec *unavailableRecorder, bufferMode bool) *unavailableResponseWriter {
+	rw := &unavailableResponseWriter{
+		w:          w,
+		rec:        rec,
+		bufferMode: bufferMode,
+	}
+	if bufferMode {
+		rw.hdr = make(http.Header)
+	}
+	return rw
+}
+
+func (rw *unavailableResponseWriter) Header() http.Header {
+	if rw.bufferMode {
+		return rw.hdr
+	}
+	return rw.w.Header()
+}
+
+func (rw *unavailableResponseWriter) WriteHeader(code int) {
+	if rw.bufferMode {
+		// x/net/webdav 在 PROPFIND 遍历中途出错时会先写 207 XML 再由 ServeHTTP 补写 500，
+		// 缓冲模式下检测到后续错误状态码时丢弃残缺 XML，保证客户端收到完整一致的错误响应。
+		if rw.status == 0 || (rw.status == webdav.StatusMulti && code >= 400) {
+			rw.status = code
+			rw.buf.Reset()
+			rw.hdr.Del("Content-Type")
+		}
+		return
+	}
+	if rw.wroteHeader || rw.suppressed {
+		return
+	}
+	if rw.rec.Err() != nil {
+		rw.suppressed = true
+		return
+	}
+	rw.wroteHeader = true
+	rw.w.WriteHeader(code)
+}
+
+func (rw *unavailableResponseWriter) Write(p []byte) (int, error) {
+	if rw.bufferMode {
+		if rw.status == 0 {
+			rw.status = http.StatusOK
+		}
+		return rw.buf.Write(p)
+	}
+	if rw.suppressed {
+		return len(p), nil
+	}
+	if !rw.wroteHeader {
+		if rw.rec.Err() != nil {
+			rw.suppressed = true
+			return len(p), nil
+		}
+		rw.wroteHeader = true
+	}
+	return rw.w.Write(p)
+}
+
+func (rw *unavailableResponseWriter) finish(r *http.Request) {
+	if uErr := rw.rec.Err(); uErr != nil {
+		if rw.bufferMode || !rw.wroteHeader {
+			// 清理 webdav.Handler 可能提前写入的资源头，确保 503 响应语义干净。
+			rw.w.Header().Del("ETag")
+			rw.w.Header().Del("Content-Length")
+			rw.w.Header().Del("Content-Type")
+			writeServiceUnavailable(rw.w, r, uErr)
+			return
+		}
+		return
+	}
+	if !rw.bufferMode {
+		return
+	}
+	dstHdr := rw.w.Header()
+	for k, vals := range rw.hdr {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		dstHdr[k] = cp
+	}
+	if rw.status != 0 {
+		rw.w.WriteHeader(rw.status)
+	}
+	if rw.buf.Len() > 0 {
+		_, _ = rw.w.Write(rw.buf.Bytes())
+	}
+}
+
+func retryAfterSeconds(err error) int {
+	var ue *provider.UnavailableError
+	if errors.As(err, &ue) && ue != nil && ue.RetryAfter > 0 {
+		secs := int(math.Ceil(ue.RetryAfter.Seconds()))
+		if secs >= 1 {
+			return secs
+		}
+	}
+	return 1
+}
+
+// writeServiceUnavailable 向客户端返回标准 503 Service Unavailable 与向上取整（最小 1 秒）的 Retry-After 头。
+func writeServiceUnavailable(w http.ResponseWriter, r *http.Request, err error) {
+	secs := retryAfterSeconds(err)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	if r != nil && r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 }

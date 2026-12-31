@@ -352,7 +352,7 @@ func TestBuildMultiTenantFS(t *testing.T) {
 	}
 	provs := make(map[string]provider.StorageProvider, len(cfg.Tenants))
 	for _, tenant := range cfg.TenantNames() {
-		p, pErr := baidu.NewProvider(tenant, cfg.Tenants[tenant].Baidu, ts, baidu.WithLogger(logger))
+		p, pErr := baidu.NewProvider(tenant, *cfg.Tenants[tenant].Baidu, ts, baidu.WithLogger(logger))
 		if pErr != nil {
 			t.Fatalf("NewProvider(%s): %v", tenant, pErr)
 		}
@@ -365,5 +365,87 @@ func TestBuildMultiTenantFS(t *testing.T) {
 	names := mfs.TenantNames()
 	if len(names) != 2 || names[0] != "backup" || names[1] != "main" {
 		t.Fatalf("unexpected TenantNames: %v", names)
+	}
+}
+
+func TestAuthCmd_RejectsS3Tenant(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfgFile := writeTestMultiTenantConfig(t, map[string]any{
+		"minio": map[string]any{
+			"s3": map[string]any{
+				"endpoint":  "http://127.0.0.1:9000",
+				"accessKey": "ak-test",
+				"secretKey": "sk-test",
+			},
+		},
+	}, []any{})
+
+	root := newRootCmd(logger)
+	root.SilenceErrors = true
+	root.SetArgs([]string{"--config", cfgFile, "auth", "--tenant", "minio"})
+	err := root.Execute()
+	if err == nil {
+		t.Fatal("expected auth to reject S3 tenant")
+	}
+	for _, want := range []string{"S3", "accessKey/secretKey", "OAuth"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q in error, got: %v", want, err)
+		}
+	}
+}
+
+func TestBuildProviders_MixedBaiduAndS3AndPerTenantReadOnlyAndBreakerStatus(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfgFile := writeTestMultiTenantConfig(t, map[string]any{
+		"main": map[string]any{
+			"baidu": map[string]any{"remoteRoot": "/dav"},
+		},
+		"minio": map[string]any{
+			"readOnly": true,
+			"s3": map[string]any{
+				"endpoint":  "http://127.0.0.1:19000",
+				"bucket":    "archive",
+				"accessKey": "ak-test",
+				"secretKey": "sk-test",
+			},
+		},
+	}, []any{})
+
+	deps, err := loadRuntimeDeps(context.Background(), cfgFile, logger, false)
+	if err != nil {
+		t.Fatalf("loadRuntimeDeps: %v", err)
+	}
+	if len(deps.providers) != 2 {
+		t.Fatalf("expected 2 providers, got %d", len(deps.providers))
+	}
+	if deps.providers["main"].Name() != "baidu:main" {
+		t.Fatalf("expected main provider baidu:main, got %q", deps.providers["main"].Name())
+	}
+	if deps.providers["minio"].Name() != "s3" {
+		t.Fatalf("expected minio provider s3, got %q", deps.providers["minio"].Name())
+	}
+
+	// 验证单租户 readOnly 精确透传到目标 *dav.FS，而不影响同网关内的可写租户。
+	mfs, err := buildMultiTenantFS(deps.cfg, deps.providers, logger)
+	if err != nil {
+		t.Fatalf("buildMultiTenantFS: %v", err)
+	}
+	minioFS, ok := mfs.TenantFS("minio")
+	if !ok || !minioFS.ReadOnly() {
+		t.Fatalf("expected minio tenant FS to be readOnly=true (ok=%v)", ok)
+	}
+	mainFS, ok := mfs.TenantFS("main")
+	if !ok || mainFS.ReadOnly() {
+		t.Fatalf("expected main tenant FS to be readOnly=false (ok=%v)", ok)
+	}
+
+	// 验证 /status 熔断器采集仅收集实现 HealthReporter 的 S3 租户，且初始状态为 closed。
+	breakers := collectProviderBreakers(deps.providers)
+	if len(breakers) != 1 {
+		t.Fatalf("expected 1 breaker reporter (minio), got %+v", breakers)
+	}
+	bs, ok := breakers["minio"]
+	if !ok || bs.State != provider.BreakerClosed {
+		t.Fatalf("expected minio breaker closed, got ok=%v status=%+v", ok, bs)
 	}
 }

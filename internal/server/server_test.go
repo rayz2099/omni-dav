@@ -21,8 +21,8 @@ func TestHealthzAndBasicAuth(t *testing.T) {
 			Password:  "s3cr3t-pass",
 		},
 		Tenants: map[string]config.TenantConfig{
-			"work": {Baidu: config.BaiduConfig{RemoteRoot: "/dav"}},
-			"main": {Baidu: config.BaiduConfig{RemoteRoot: "/dav"}},
+			"work": {Baidu: &config.BaiduConfig{RemoteRoot: "/dav"}},
+			"main": {Baidu: &config.BaiduConfig{RemoteRoot: "/dav"}},
 		},
 	}
 
@@ -105,7 +105,7 @@ func TestStatusEndpointWithProviderAndAuth(t *testing.T) {
 			Password:  "s3cr3t-pass",
 		},
 		Tenants: map[string]config.TenantConfig{
-			"main": {Baidu: config.BaiduConfig{RemoteRoot: "/dav"}},
+			"main": {Baidu: &config.BaiduConfig{RemoteRoot: "/dav"}},
 		},
 	}
 	davDummy := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
